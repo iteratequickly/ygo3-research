@@ -46,6 +46,12 @@ The goal is to investigate the original game's network communication, understand
 |:---:|:---:|
 | <img src="https://raw.githubusercontent.com/iteratequickly/ygo3-research/refs/heads/main/assets/image11.png" alt="Duel Draw"> | <img src="https://raw.githubusercontent.com/iteratequickly/ygo3-research/refs/heads/main/assets/image12.png" alt="Duel Surrender"> |
 
+### Magpie Upscaling (Fullscreen 1920×1080 using Anime4K model)
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/iteratequickly/ygo3-research/refs/heads/main/assets/image13.png" alt="Magpie Upscaling" width="800">
+</div>
+
 
 ### LLM AI Log
 
