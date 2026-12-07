@@ -718,6 +718,46 @@
             grid-template-columns: repeat(5, minmax(0, 1fr));
         }
 
+        /* Keep the two Magpie auto-close options side by side as a compact grid. */
+        .magpie-toggle-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 12px;
+        }
+
+        .magpie-toggle-option {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            min-width: 0;
+            padding: 12px 14px;
+            border: 1px solid var(--border);
+            border-radius: var(--radius-md);
+            background: var(--surface-deep);
+        }
+
+        .magpie-toggle-copy {
+            display: grid;
+            gap: 4px;
+            min-width: 0;
+        }
+
+        .magpie-toggle-copy strong {
+            color: var(--text-secondary);
+            font-size: 0.85rem;
+            font-weight: 600;
+        }
+
+        .magpie-toggle-copy small {
+            color: var(--muted);
+            font-size: 0.76rem;
+            line-height: 1.35;
+        }
+
+        .magpie-toggle-option>.modern-switch {
+            flex: 0 0 auto;
+        }
+
         .field {
             display: grid;
             grid-template-rows: auto auto;
@@ -893,6 +933,14 @@
             gap: 10px;
             cursor: pointer;
             user-select: none;
+        }
+
+        /* Keep switch labels hit-testable only around the actual control.
+           Grid items otherwise stretch to the full width of their .field. */
+        .field>.modern-switch {
+            justify-self: start;
+            align-self: start;
+            width: max-content;
         }
 
         .modern-switch input {
@@ -1654,6 +1702,164 @@
                 min-height: 360px;
             }
         }
+
+        /* ---- narrated replay player, leaderboard and the admin additions ---- */
+        .rp-tools {
+            margin: 0 0 14px;
+        }
+
+        .rp-lp {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 14px;
+            margin: 6px 0 14px;
+        }
+
+        .rp-side {
+            background: var(--panel-elevated);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            padding: 10px 14px;
+        }
+
+        .rp-side strong {
+            display: block;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            color: var(--text-heading);
+        }
+
+        .rp-bar {
+            height: 10px;
+            margin: 8px 0;
+            border-radius: 5px;
+            background: var(--border);
+            overflow: hidden;
+        }
+
+        .rp-bar i {
+            display: block;
+            height: 100%;
+            width: 100%;
+            background: var(--accent);
+            transition: width 0.3s;
+        }
+
+        .rp-side:last-child .rp-bar i {
+            background: var(--danger);
+        }
+
+        .rp-n {
+            font-family: var(--font-mono);
+            font-size: 1.5rem;
+            color: var(--text-heading);
+        }
+
+        .rp-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+
+        .rp-controls input[type="range"] {
+            flex: 1;
+            min-width: 140px;
+        }
+
+        .rp-controls select {
+            width: auto;
+        }
+
+        .feature-content .rp-log {
+            columns: 1;
+            list-style: none;
+            margin: 0;
+            padding: 0;
+            max-height: 52vh;
+            overflow: auto;
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            background: var(--panel-solid);
+        }
+
+        .rp-log li {
+            padding: 6px 14px;
+            border-bottom: 1px solid var(--border-subtle);
+            cursor: pointer;
+            opacity: 0.4;
+        }
+
+        .rp-log li.past {
+            opacity: 1;
+        }
+
+        .rp-log li.now {
+            opacity: 1;
+            font-weight: 600;
+            background: var(--accent-soft);
+        }
+
+        .rp-log li.turn {
+            color: var(--accent-bright);
+            font-weight: 600;
+        }
+
+        .rp-log li.phase {
+            color: var(--text-secondary);
+            font-size: 0.88rem;
+        }
+
+        .rp-log li.win {
+            color: var(--danger);
+            font-weight: 700;
+        }
+
+        .admin-table input.setting-input {
+            width: 110px;
+            padding: 6px 10px;
+            font-family: var(--font-mono);
+            font-size: 0.86rem;
+            color: var(--text);
+            background: var(--surface-deep);
+            border: 1px solid var(--border);
+            border-radius: 7px;
+        }
+
+        .admin-table input.setting-input:focus {
+            outline: none;
+            border-color: var(--accent);
+            background: var(--input-focus-bg);
+        }
+
+        #adminSettingsBody td.mono {
+            white-space: nowrap;
+        }
+
+        .admin-table td.dim {
+            color: var(--text-secondary);
+        }
+
+        pre.admin-output {
+            margin: 10px 0 0;
+            padding: 12px 14px;
+            max-height: 320px;
+            overflow: auto;
+            white-space: pre-wrap;
+            word-break: break-word;
+            background: var(--console-bg);
+            color: var(--console-text);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            font-family: var(--font-mono);
+            font-size: 0.82rem;
+        }
+
+        pre.admin-output:empty {
+            display: none;
+        }
     </style>
 
     <script src="lucide.min.js"></script>
@@ -1680,7 +1886,7 @@
                     <div class="brand-title">
                         <span>YGO3-<span class="accent">RESEARCH</span></span>
                     </div>
-                    <span class="version-tag">v1.5</span>
+                    <span class="version-tag">v1.6</span>
                 </div>
             </div>
 
@@ -1718,10 +1924,20 @@
                             <i data-lucide="clapperboard" class="nav-icon"></i>
                             <span>Duel Recordings</span>
                         </button>
+                        <button class="nav-button" data-tab="duellogs">
+                            <i data-lucide="film" class="nav-icon"></i>
+                            <span>In-Game Duel Logs</span>
+                        </button>
+                        <button class="nav-button" data-tab="players">
+                            <i data-lucide="trophy" class="nav-icon"></i>
+                            <span>Leaderboard</span>
+                        </button>
                         <button class="nav-button" data-tab="packs">
                             <i data-lucide="package" class="nav-icon"></i>
                             <span>Booster Catalogue</span>
                         </button>
+                        <button class="nav-button" data-tab="banlists"><i data-lucide="scale"
+                                class="nav-icon"></i><span>Banlist Options</span></button>
                     </nav>
                 </div>
 
@@ -1742,6 +1958,10 @@
                 <div>
                     <div class="nav-section-label">Preferences</div>
                     <nav aria-label="Preferences Navigation">
+                        <button class="nav-button" data-tab="magpie">
+                            <i data-lucide="monitor-up" class="nav-icon"></i>
+                            <span>Magpie Upscaling</span>
+                        </button>
                         <button class="nav-button" data-tab="gui">
                             <i data-lucide="palette" class="nav-icon"></i>
                             <span>GUI Settings</span>
@@ -2221,6 +2441,147 @@
                         <p class="admin-note">The game shows a maintenance icon with the time left. The server itself
                             stays up. A called-off countdown clears from the icon at the next login.</p>
                     </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div class="panel-title-group">
+                                <i data-lucide="sliders-horizontal" class="panel-title-icon"></i>
+                                <h3>Live Settings</h3>
+                            </div>
+                            <span class="badge">no restart needed</span>
+                        </div>
+                        <p class="admin-note">Prices and limits the server reads each time it uses them. A change
+                            applies at the game's next request and is kept for the next start. Also works while the
+                            server is stopped.</p>
+                        <div class="admin-table-wrap">
+                            <table class="admin-table">
+                                <thead>
+                                    <tr>
+                                        <th>Setting</th>
+                                        <th>Value</th>
+                                        <th>Default</th>
+                                        <th>What it does</th>
+                                        <th></th>
+                                    </tr>
+                                </thead>
+                                <tbody id="adminSettingsBody"></tbody>
+                            </table>
+                            <div class="admin-empty" id="adminSettingsEmpty">Loading…</div>
+                        </div>
+                        <div class="button-row">
+                            <button class="button secondary" id="adminSettingsRefreshButton">
+                                <i data-lucide="refresh-cw" class="btn-icon"></i>
+                                <span>Refresh</span>
+                            </button>
+                            <button class="button secondary" id="adminSettingsResetAllButton">
+                                <i data-lucide="rotate-ccw" class="btn-icon"></i>
+                                <span>Reset All to Defaults</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div class="panel-title-group">
+                                <i data-lucide="award" class="panel-title-icon"></i>
+                                <h3>Titles</h3>
+                            </div>
+                            <span class="badge">grant · revoke · list</span>
+                        </div>
+                        <div class="field-grid two" style="margin-top: 18px;">
+                            <label class="field">
+                                <span>Player (id or name)</span>
+                                <input id="adminTitlePlayer" type="text" list="adminOnlinePlayers"
+                                    placeholder="Players online are suggested">
+                                <datalist id="adminOnlinePlayers"></datalist>
+                            </label>
+                            <label class="field">
+                                <span>Title (id or part of its name)</span>
+                                <input id="adminTitleName" type="text" placeholder="e.g. 301 or ULTIMATE*">
+                            </label>
+                        </div>
+                        <div class="button-row">
+                            <button class="button primary" id="adminTitleGrantButton">
+                                <i data-lucide="gift" class="btn-icon"></i>
+                                <span>Grant Title</span>
+                            </button>
+                            <button class="button secondary" id="adminTitleRevokeButton">
+                                <i data-lucide="x-circle" class="btn-icon"></i>
+                                <span>Take Away</span>
+                            </button>
+                            <button class="button secondary" id="adminTitleOwnedButton">
+                                <i data-lucide="list" class="btn-icon"></i>
+                                <span>Titles the Player Owns</span>
+                            </button>
+                            <button class="button secondary" id="adminTitleCatalogueButton">
+                                <i data-lucide="book-open" class="btn-icon"></i>
+                                <span>All Titles</span>
+                            </button>
+                        </div>
+                        <p class="admin-note">Players wear a title with <code>!title</code> in chat or in Avatar
+                            Settings. The player is told in chat when a title is granted. Titles the game gives
+                            everyone cannot be taken away.</p>
+                        <pre class="admin-output" id="adminTitleOutput"></pre>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div class="panel-title-group">
+                                <i data-lucide="swords" class="panel-title-icon"></i>
+                                <h3>Player Records</h3>
+                            </div>
+                            <span class="badge">wins · losses · NPC panel</span>
+                        </div>
+                        <div class="field-grid two" style="margin-top: 18px;">
+                            <label class="field">
+                                <span>Player (id or name)</span>
+                                <input id="adminRecordsPlayer" type="text" list="adminOnlinePlayers"
+                                    placeholder="Players online are suggested">
+                            </label>
+                        </div>
+                        <div class="button-row">
+                            <button class="button primary" id="adminRecordsButton">
+                                <i data-lucide="list-checks" class="btn-icon"></i>
+                                <span>Show Records</span>
+                            </button>
+                        </div>
+                        <p class="admin-note">The tally the game shows: lifetime wins and losses, the record against
+                            each opponent (the result screen), and the NPC panel's wins, losses and experience.
+                            Experience unlocks an NPC's higher levels and can be switched off with the
+                            <code>npc-experience</code> setting.
+                        </p>
+                        <pre class="admin-output" id="adminRecordsOutput"></pre>
+                    </div>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div class="panel-title-group">
+                                <i data-lucide="scroll-text" class="panel-title-icon"></i>
+                                <h3>Audit Log</h3>
+                            </div>
+                            <span class="badge">what was changed, and when</span>
+                        </div>
+                        <div class="field-grid two" style="margin-top: 18px;">
+                            <label class="field">
+                                <span>Entries</span>
+                                <input class="mono" id="adminAuditCount" type="number" min="1" max="200" value="30">
+                            </label>
+                            <label class="field">
+                                <span>Only this operation (optional)</span>
+                                <input id="adminAuditOp" type="text" placeholder="e.g. give-bp, set, news">
+                            </label>
+                        </div>
+                        <div class="button-row">
+                            <button class="button primary" id="adminAuditLoadButton">
+                                <i data-lucide="refresh-cw" class="btn-icon"></i>
+                                <span>Load Log</span>
+                            </button>
+                        </div>
+                        <p class="admin-note">Every operation that changes something is written to
+                            <code>data/ygo3_audit.jsonl</code>, refused ones too. Reading the log is not logged.
+                        </p>
+                        <pre class="admin-output" id="adminAuditOutput"></pre>
+                    </div>
                 </section>
 
                 <!-- CARD IDS -->
@@ -2285,15 +2646,17 @@
                     <header class="page-header">
                         <div>
                             <h2>Local NPC AI / LM Studio</h2>
-                            <p>Connect a local LLM endpoint to drive intelligent NPC duel behavior.</p>
+                            <p>Connect LM Studio for NPC duel decisions and contextual chat text for existing in-game
+                                duelists.</p>
                         </div>
                     </header>
 
                     <div class="panel">
                         <div class="toggle-card">
                             <div class="toggle-card-text">
-                                <strong>Enable AI-Controlled NPCs</strong>
-                                <span>Route NPC decision states through LM Studio's local API</span>
+                                <strong>Enable Contextual NPC Chat</strong>
+                                <span>Use LM Studio for CPU decision prompts and situational chat; built-in AI remains
+                                    the fallback when the model cannot answer.</span>
                             </div>
                             <label class="modern-switch">
                                 <input id="npc_ai_enabled" type="checkbox">
@@ -2344,6 +2707,11 @@
                         <div class="callout-box subtle">
                             <i data-lucide="info" class="callout-icon"></i>
                             <span id="aiStatus">AI status: Not tested</span>
+                        </div>
+                        <div class="callout-box subtle">
+                            <i data-lucide="message-circle" class="callout-icon"></i>
+                            <span>NPC chat uses the existing NPC identity and roster. No custom NPC IDs, decks,
+                                portraits, models or roster slots are created.</span>
                         </div>
                     </div>
                 </section>
@@ -2547,6 +2915,115 @@
                     </div>
                 </section>
 
+                <!-- MAGPIE UPSCALING -->
+                <section class="tab" id="tab-magpie">
+                    <header class="page-header">
+                        <div>
+                            <h2>Magpie Game Upscaling</h2>
+                            <p>Launch YGO3 and apply a Magpie scaling profile to the game window.</p>
+                        </div>
+                    </header>
+
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div class="panel-title-group">
+                                <i data-lucide="monitor-up" class="panel-title-icon"></i>
+                                <h3>Game & Magpie Configuration</h3>
+                            </div>
+                            <span class="status-pill-inline" id="magpieStatus">Ready</span>
+                        </div>
+                        <label class="field">
+                            <span>YGO3 Game Executable</span>
+                            <div class="input-with-actions">
+                                <input class="mono" id="magpie_game_exe" placeholder="Path to the YGO3 game .exe">
+                                <button type="button" class="button secondary" id="browseMagpieGame">
+                                    <i data-lucide="folder-open" class="btn-icon"></i><span>Browse</span>
+                                </button>
+                            </div>
+                        </label>
+                        <label class="field">
+                            <span>Magpie Executable</span>
+                            <div class="input-with-actions">
+                                <input class="mono" id="magpie_exe" placeholder="Path to Magpie.exe">
+                                <button type="button" class="button secondary" id="browseMagpieExe">
+                                    <i data-lucide="folder-open" class="btn-icon"></i><span>Browse</span>
+                                </button>
+                                <button type="button" class="button secondary" id="refreshMagpieModels">
+                                    <i data-lucide="refresh-cw" class="btn-icon"></i><span>Refresh Models</span>
+                                </button>
+                                <a class="button secondary" id="getMagpieReleases"
+                                    href="https://github.com/Blinue/Magpie/releases" target="_blank"
+                                    rel="noopener noreferrer" style="text-decoration: none;">
+                                    <i data-lucide="download" class="btn-icon"></i><span>Get Magpie</span>
+                                </a>
+                            </div>
+                        </label>
+                        <div class="field-grid">
+                            <label class="field">
+                                <span>Upscaling Model</span>
+                                <select id="magpie_model">
+                                    <option value="Anime4K">Anime4K</option>
+                                </select>
+                            </label>
+                            <label class="field">
+                                <span>Magpie Toggle Hotkey (sent when F11 is pressed in-game)</span>
+                                <input id="magpie_hotkey" value="Alt+Shift+A" aria-readonly="true" readonly
+                                    tabindex="-1" title="Fixed hotkey; press F11 while YGO3 is in the foreground."
+                                    style="pointer-events: none; user-select: none; -webkit-user-select: none; cursor: default;">
+                            </label>
+                        </div>
+                        <div class="button-row">
+                            <button class="button success" id="launchMagpieGame">
+                                <i data-lucide="play" class="btn-icon"></i><span>Launch Game & Upscale</span>
+                            </button>
+                            <button class="button secondary" id="toggleMagpieScaling">
+                                <i data-lucide="maximize" class="btn-icon"></i><span>Toggle Scaling</span>
+                            </button>
+                        </div>
+                        <div class="field-grid magpie-toggle-grid" style="margin-top: 14px;">
+                            <div class="magpie-toggle-option">
+                                <div class="magpie-toggle-copy">
+                                    <strong>Close game automatically</strong>
+                                    <small>Close YGO3 when the GUI exits.</small>
+                                </div>
+                                <label class="modern-switch" title="Close game automatically"><input type="checkbox"
+                                        id="magpie_close_game_on_gui_exit"><span class="switch-track"></span></label>
+                            </div>
+                            <div class="magpie-toggle-option">
+                                <div class="magpie-toggle-copy">
+                                    <strong>Close Magpie automatically</strong>
+                                    <small>Close Magpie when YGO3 exits or the GUI closes.</small>
+                                </div>
+                                <label class="modern-switch" title="Close Magpie automatically"><input type="checkbox"
+                                        id="magpie_close_app_on_exit"><span class="switch-track"></span></label>
+                            </div>
+                        </div>
+                        <p class="admin-note">Magpie must be installed and configured at least once. The selected model
+                            must exist in Magpie's scaling-mode list. Press F11 while YGO3 is focused to toggle scaling;
+                            the configured Magpie shortcut is sent only to the game.</p>
+                    </div>
+                    <div class="panel">
+                        <div class="panel-header">
+                            <div class="panel-title-group">
+                                <i data-lucide="activity" class="panel-title-icon"></i>
+                                <h3>Runtime Status</h3>
+                            </div>
+                            <button class="button secondary small" id="refreshMagpieStatus"><i data-lucide="refresh-cw"
+                                    class="btn-icon"></i><span>Refresh</span></button>
+                        </div>
+                        <div class="kpi-grid">
+                            <div class="kpi-card">
+                                <div class="kpi-top"><span>Game Process</span></div>
+                                <div class="kpi-value" id="magpieGameState">STOPPED</div>
+                            </div>
+                            <div class="kpi-card">
+                                <div class="kpi-top"><span>Magpie Process</span></div>
+                                <div class="kpi-value" id="magpieProcessState">UNKNOWN</div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
             </main>
         </div>
     </div>
@@ -2581,7 +3058,11 @@
             "npc_ai_timeout",
             "gui_theme",
             "gui_font_family",
-            "gui_font_size"
+            "gui_font_size",
+            "magpie_game_exe",
+            "magpie_exe",
+            "magpie_model",
+            "magpie_hotkey"
         ];
 
         const FONT_MAP = {
@@ -2592,8 +3073,11 @@
         };
 
         const COMMUNITY_ROUTES = {
-            replays: ["/api/features/replays", "Duel Recordings", "Browse recorded duel event timelines and match outcomes."],
-            packs: ["/api/features/packs", "Booster Catalogue", "Browse booster packs and card rarity tiers."]
+            replays: ["/api/features/replays", "Duel Recordings", "Watch recorded duels step by step with both players' life points, or browse the raw engine events."],
+            duellogs: ["/api/features/duellogs", "In-Game Duel Logs", "The duel logs the game itself can replay on the duel field."],
+            players: ["/api/features/leaderboard", "Leaderboard", "Players ranked by wins, then win rate, then fewer losses."],
+            packs: ["/api/features/packs", "Booster Catalogue", "Browse loaded booster packs and card rarity tiers."],
+            banlists: ["/api/features/banlists", "Banlist Options", "Choose the regulation used as the host-wide login default."]
         };
 
         const MAX_LOG_LINES = 1500;
@@ -2606,6 +3090,11 @@
         let currentCommunityRoute = null;
         let featureRows = [];
         let activeReplay = null;
+        let replaySteps = null;
+        let replayStepsError = "";
+        let replayView = "narrated";
+        let replayPos = -1;
+        let replayTimer = null;
 
         const activeLevelFilters = {
             serverLog: "all",
@@ -2717,6 +3206,26 @@
                 }
             });
 
+            ["magpie_close_game_on_gui_exit", "magpie_close_app_on_exit"].forEach(key => {
+                const control = byId(key);
+                if (control) control.checked = /^(true|1|yes|on)$/i.test(String(launcherConfig[key] ?? "false"));
+            });
+
+            if (byId("magpie_model") && launcherConfig.magpie_model) {
+                const selector = byId("magpie_model");
+                if (!Array.from(selector.options).some(opt => opt.value === String(launcherConfig.magpie_model))) {
+                    const option = document.createElement("option");
+                    option.value = String(launcherConfig.magpie_model);
+                    option.textContent = String(launcherConfig.magpie_model);
+                    selector.appendChild(option);
+                }
+                selector.value = String(launcherConfig.magpie_model);
+            }
+
+            if (byId("profilePlayerId") && launcherConfig.user_id !== undefined) {
+                byId("profilePlayerId").value = String(launcherConfig.user_id || "1001");
+            }
+
             if (byId("modelSelector") && launcherConfig.lm_studio_model !== undefined) {
                 const selector = byId("modelSelector");
                 const targetModel = String(launcherConfig.lm_studio_model || "");
@@ -2773,8 +3282,8 @@
          */
 
         async function communityApi(feature) {
-            if (!["players", "teams", "replays", "packs"].includes(feature)) {
-                throw new Error("Unknown community feature.");
+            if (!Object.prototype.hasOwnProperty.call(COMMUNITY_ROUTES, feature)) {
+                throw new Error("Unknown feature view.");
             }
 
             if (typeof eel.get_community_feature !== "function") {
@@ -2796,6 +3305,7 @@
             const route = COMMUNITY_ROUTES[currentCommunityRoute];
             if (!route) return;
 
+            stopReplayPlayback();
             activeReplay = null;
             featureRows = [];
 
@@ -2808,12 +3318,8 @@
 
             try {
                 const data = await communityApi(currentCommunityRoute);
-
-                if (!Array.isArray(data.items)) {
-                    throw new Error("The server returned an invalid data format.");
-                }
-
-                featureRows = data.items;
+                featureRows = Array.isArray(data.items) ? data.items : [];
+                window.currentFeaturePayload = data.payload ?? data.data ?? {};
                 renderCommunityFeature();
 
             } catch (error) {
@@ -2830,34 +3336,138 @@
 
             byId("backToList")?.classList.toggle("hidden", !activeReplay);
 
-            if (currentCommunityRoute === "players" ||
-                currentCommunityRoute === "teams") {
+            const payload = window.currentFeaturePayload || {};
 
+            if (currentCommunityRoute === "banlists") {
+                // Support the catalogue field names used by older and newer
+                // YGO3 server responses, and derive the default from the
+                // top-level ID when individual rows omit is_default.
+                const defaultId = payload.default_id ?? payload.default_regulation_id ??
+                    payload.defaultRegulationId ?? payload.default?.id ?? null;
+                const normalizedRows = featureRows.map(r => {
+                    const id = r.id ?? r.regulation_id ?? r.regulationId ?? r.value ?? "";
+                    const name = r.name ?? r.label ?? r.title ?? r.description ?? `Regulation ${id}`;
+                    const isDefault = r.is_default === true || r.isDefault === true ||
+                        (defaultId !== null && String(id) === String(defaultId));
+                    return { ...r, id, name, is_default: isDefault };
+                });
+                const rows = normalizedRows.filter(r =>
+                    !q || `${r.id} ${r.name} ${JSON.stringify(r)}`.toLowerCase().includes(q)
+                );
+                const currentName = normalizedRows.find(r => r.is_default)?.name;
+                content.innerHTML = `<div class="callout-box subtle"><i data-lucide="info" class="callout-icon"></i><span>Choose the banlist the server advertises to players when they log in. This changes the host-wide default saved by the server.</span></div>` +
+                    `<p class="muted">Current host default: <strong>${esc(currentName || defaultId || "Unknown")}</strong></p>` +
+                    (rows.length
+                        ? renderFeatureTable(["Regulation ID", "Banlist", "Host default", "Action"], rows.map(r => {
+                            const validId = String(r.id).trim() !== "";
+                            return `<tr><td>${esc(r.id)}</td><td>${esc(r.name)}</td><td>${r.is_default ? "Yes" : "No"}</td><td>${r.is_default ? '<span class="muted">Current default</span>' : validId ? `<button class="button secondary small set-host-banlist" data-regulation-id="${esc(r.id)}">Set as host default</button>` : '<span class="muted">Unavailable</span>'}</td></tr>`;
+                        }))
+                        : '<div class="empty-state">No banlist regulations were returned by the server.</div>');
+                return;
+            }
+
+            if (currentCommunityRoute === "players") {
                 const rows = featureRows.filter(r =>
                     JSON.stringify(r).toLowerCase().includes(q)
                 );
+                const percent = (r) => {
+                    const v = Number(r.win_rate || 0);
+                    return ((v <= 1 ? v * 100 : v)).toFixed(1) + "%";
+                };
 
-                const isTeam = currentCommunityRoute === "teams";
-
-                content.innerHTML = renderFeatureTable(
-                    isTeam
-                        ? ["#", "Team", "Members", "Wins", "Losses", "Draws", "Duels", "Win rate"]
-                        : ["#", "Player", "Wins", "Losses", "Draws", "Duels", "Win rate"],
-
-                    rows.map((r, i) => `
+                content.innerHTML =
+                    '<div class="callout-box subtle"><i data-lucide="info" class="callout-icon"></i><span>Ranked by wins, then win rate, then fewer losses; equal records share a rank. ' +
+                    'Players with no duels are not listed. Players can also open <code>/web/leaderboard</code> on the server\'s web port.</span></div>' +
+                    (rows.length
+                        ? renderFeatureTable(
+                            ["#", "Player", "Title", "Flag", "Wins", "Losses", "Draws", "Win rate"],
+                            rows.map(r => `
                 <tr>
-                    <td>${i + 1}</td>
+                    <td>${esc(r.rank ?? "")}</td>
                     <td>${esc(r.name)}</td>
-                    ${isTeam ? `<td>${esc(r.members ?? "")}</td>` : ""}
+                    <td>${esc(r.title || "")}</td>
+                    <td>${esc(r.country || "")}</td>
                     <td>${esc(r.wins ?? 0)}</td>
                     <td>${esc(r.losses ?? 0)}</td>
                     <td>${esc(r.draws ?? 0)}</td>
-                    <td>${esc(r.duels ?? 0)}</td>
-                    <td>${Number(r.win_rate || 0).toFixed(1)}%</td>
-                </tr>
-            `)
-                );
+                    <td>${percent(r)}</td>
+                </tr>`))
+                        : `<div class="empty-state">${q ? "No matching players." : "No duels have been played yet."}</div>`);
+                if (typeof lucide !== "undefined") lucide.createIcons();
+                return;
+            }
 
+            if (currentCommunityRoute === "duellogs") {
+                const payload = window.currentFeaturePayload || {};
+                const rows = featureRows.filter(r =>
+                    JSON.stringify(r).toLowerCase().includes(q)
+                );
+                const fmtSize = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+
+                content.innerHTML =
+                    '<div class="callout-box subtle"><i data-lucide="info" class="callout-icon"></i><span>These are the files the game plays on the real duel field. ' +
+                    'When the game runs on this computer, the server also copies each new log into the game\'s own folder for that player, so it appears in ' +
+                    '<strong>Duel Log &rarr; Latest Duel Logs &rarr; Play</strong> (reopen the Duel Log window to refresh it). After a duel between players the game also downloads its own copy. ' +
+                    'The same files are listed under <strong>Duel Log &rarr; Server Duel Logs</strong>.</span></div>' +
+                    '<div class="button-row rp-tools" style="margin-top: 12px;">' +
+                    '<button type="button" class="button secondary small" id="dlogFolderButton">Where the game looks</button>' +
+                    '<button type="button" class="button primary small" id="dlogInstallButton">Install all into the game</button>' +
+                    '</div>' +
+                    (payload.enabled === false
+                        ? '<p class="muted"><strong>Recording is switched off</strong> (setting <code>duel-logs</code> in Admin Tools); no new logs are being kept.</p>'
+                        : "") +
+                    (rows.length
+                        ? renderFeatureTable(
+                            ["Date", "Player 1", "Player 2", "File", "Size", ""],
+                            rows.map(r => `
+                <tr>
+                    <td>${esc(r.date || "")}</td>
+                    <td>${esc(r.player_1_name || "")} <span class="muted">Lv${esc(r.dlv_1 ?? "")}</span></td>
+                    <td>${esc(r.player_2_name || "")} <span class="muted">Lv${esc(r.dlv_2 ?? "")}</span></td>
+                    <td class="mono">${esc(r.filename)}</td>
+                    <td>${esc(fmtSize(Number(r.size || 0)))}</td>
+                    <td>
+                        <button type="button" class="button secondary small" data-dlog-inspect="${esc(r.filename)}">Inspect</button>
+                        <button type="button" class="button secondary small" data-dlog-copy="${esc(r.url || "")}">Copy link</button>
+                    </td>
+                </tr>`))
+                        : `<div class="empty-state">${q ? "No matching duel logs." : "No duel logs are kept yet. One is saved after each duel."}</div>`) +
+                    '<pre class="admin-output" id="dlogInspectOutput"></pre>';
+
+                const toolOutput = (text) => { const out = byId("dlogInspectOutput"); if (out) out.textContent = text; };
+                byId("dlogFolderButton")?.addEventListener("click", async () => {
+                    try {
+                        toolOutput((await adminRun("dlog-folder", [])).message);
+                    } catch (error) {
+                        showToast(error.message || String(error), "error");
+                    }
+                });
+                byId("dlogInstallButton")?.addEventListener("click", async () => {
+                    try {
+                        const result = await adminRun("install-dlogs", []);
+                        toolOutput(result.message);
+                        showToast(result.message, "success");
+                    } catch (error) {
+                        showToast(error.message || String(error), "error");
+                    }
+                });
+                content.querySelectorAll("[data-dlog-inspect]").forEach(btn => {
+                    btn.addEventListener("click", async () => {
+                        const out = byId("dlogInspectOutput");
+                        try {
+                            const result = await adminRun("inspect-dlog", [btn.dataset.dlogInspect]);
+                            if (out) out.textContent = result.message;
+                        } catch (error) {
+                            showToast(error.message || String(error), "error");
+                        }
+                    });
+                });
+                if (typeof lucide !== "undefined") lucide.createIcons();
+                content.querySelectorAll("[data-dlog-copy]").forEach(btn => {
+                    btn.addEventListener("click", async () => {
+                        showToast(await adminCopy(btn.dataset.dlogCopy) ? "Link copied." : "Could not copy the link.", "info");
+                    });
+                });
                 return;
             }
 
@@ -2912,6 +3522,14 @@
                     return `${r.date || ""} ${p1} ${p2} ${resultAliases}`.toLowerCase();
                 }
 
+                if (activeReplay && replayView === "narrated" && replaySteps) {
+                    content.innerHTML = replayHeadHtml() + replayToolbarHtml() + narratedPlayerHtml();
+                    bindReplayToolbar(content);
+                    bindNarratedPlayer(content);
+                    byId("backToList")?.classList.remove("hidden");
+                    return;
+                }
+
                 if (activeReplay) {
                     const allEvents = Array.isArray(activeReplay.events)
                         ? activeReplay.events
@@ -2950,6 +3568,8 @@
                             )
                             : '<div class="empty-state">No matching events found.</div>');
 
+                    content.querySelector(".replay-head")?.insertAdjacentHTML("afterend", replayToolbarHtml());
+                    bindReplayToolbar(content);
                     byId("backToList")?.classList.remove("hidden");
                     return;
                 }
@@ -3126,9 +3746,139 @@
                 return;
             }
         }
+        function stopReplayPlayback() {
+            if (replayTimer) {
+                clearInterval(replayTimer);
+                replayTimer = null;
+            }
+            const button = byId("rpPlay");
+            if (button) button.textContent = "Play";
+        }
+
+        function replayHeadHtml() {
+            const r = activeReplay || {};
+            return `<div class="replay-head">
+                <h3>${esc(r.player_1_name || "Player 1")} vs ${esc(r.player_2_name || "Player 2")}</h3>
+                <p>${esc(r.date || "")} · Result: ${esc(r.result || "unknown")} ·
+                ${replaySteps ? `${replaySteps.turns} turns, ${replaySteps.steps.length} steps` : "no narration"}</p>
+            </div>`;
+        }
+
+        function replayToolbarHtml() {
+            const view = (name, label) =>
+                `<button type="button" class="button ${replayView === name ? "primary" : "secondary"} small" data-replay-view="${name}">${label}</button>`;
+            return `<div class="button-row rp-tools">
+                ${view("narrated", "Step by step")}
+                ${view("raw", "Raw events")}
+                <button type="button" class="button secondary small" id="replayExport">Save as .json / .txt</button>
+                <button type="button" class="button secondary small" id="replayBrowser">Open in browser</button>
+            </div>` + (replayView === "narrated" && !replaySteps
+                    ? `<p class="muted">${esc(replayStepsError || "This recording could not be narrated.")}</p>` : "");
+        }
+
+        function bindReplayToolbar(content) {
+            content.querySelectorAll("[data-replay-view]").forEach(btn => {
+                btn.addEventListener("click", () => {
+                    stopReplayPlayback();
+                    replayView = btn.dataset.replayView;
+                    renderCommunityFeature();
+                });
+            });
+            byId("replayExport")?.addEventListener("click", async () => {
+                if (!activeReplay) return;
+                try {
+                    const result = await adminRun("export-replay", [String(activeReplay.id)]);
+                    showToast(result.message || "Saved.", "success");
+                } catch (error) {
+                    showToast(error.message || String(error), "error");
+                }
+            });
+            byId("replayBrowser")?.addEventListener("click", async () => {
+                if (!activeReplay) return;
+                const result = await eel.get_web_url(`/web/replay/${encodeURIComponent(activeReplay.id)}`)();
+                if (result && result.success) {
+                    window.open(result.url, "_blank");
+                } else {
+                    showToast(result?.error || "The server's web address is not known yet.", "error");
+                }
+            });
+        }
+
+        function narratedPlayerHtml() {
+            const d = replaySteps;
+            const side = (i) => `<div class="rp-side"><strong>${esc(d.players[i])}</strong>
+                <div class="rp-bar"><i id="rpB${i}"></i></div><span class="rp-n" id="rpL${i}"></span></div>`;
+            return `<div class="rp-lp">${side(0)}${side(1)}</div>
+                <div class="rp-controls">
+                    <button type="button" class="button secondary small" id="rpFirst">|&lt;</button>
+                    <button type="button" class="button secondary small" id="rpPrev">&lt;</button>
+                    <button type="button" class="button primary small" id="rpPlay">Play</button>
+                    <button type="button" class="button secondary small" id="rpNext">&gt;</button>
+                    <button type="button" class="button secondary small" id="rpLast">&gt;|</button>
+                    <select id="rpSpeed">
+                        <option value="1600">0.5x</option><option value="800" selected>1x</option>
+                        <option value="400">2x</option><option value="150">5x</option>
+                    </select>
+                    <input type="range" id="rpPos" min="0" max="${d.steps.length}" value="0">
+                    <span class="muted" id="rpTurn"></span>
+                </div>
+                ${d.truncated ? '<p class="muted">The recording stops at its size limit, so the end of a very long duel is missing.</p>' : ""}
+                <ul class="rp-log" id="rpLog">${d.steps.map((st, i) =>
+                `<li class="${esc(st.k)}" data-step="${i}">${esc(st.t)}</li>`).join("")}</ul>`;
+        }
+
+        function bindNarratedPlayer(content) {
+            const d = replaySteps;
+            const last = d.steps.length - 1;
+            const log = byId("rpLog");
+
+            function show(n) {
+                replayPos = Math.max(-1, Math.min(last, n));
+                const st = replayPos < 0 ? { lp0: d.start_lp, lp1: d.start_lp, turn: 0 } : d.steps[replayPos];
+                [0, 1].forEach(i => {
+                    const lp = st["lp" + i];
+                    byId("rpL" + i).textContent = lp;
+                    byId("rpB" + i).style.width = Math.min(100, lp / d.start_lp * 100) + "%";
+                });
+                byId("rpTurn").textContent = st.turn ? "Turn " + st.turn : "Start";
+                byId("rpPos").value = replayPos + 1;
+                [...log.children].forEach((li, i) => {
+                    li.classList.toggle("now", i === replayPos);
+                    li.classList.toggle("past", i <= replayPos);
+                });
+                if (replayPos >= 0) log.children[replayPos].scrollIntoView({ block: "nearest" });
+                if (replayPos >= last) stopReplayPlayback();
+            }
+
+            function play() {
+                if (replayTimer) {
+                    stopReplayPlayback();
+                    return;
+                }
+                if (replayPos >= last) show(-1);
+                byId("rpPlay").textContent = "Pause";
+                replayTimer = setInterval(() => show(replayPos + 1), Number(byId("rpSpeed").value));
+            }
+
+            byId("rpPlay").addEventListener("click", play);
+            byId("rpNext").addEventListener("click", () => { stopReplayPlayback(); show(replayPos + 1); });
+            byId("rpPrev").addEventListener("click", () => { stopReplayPlayback(); show(replayPos - 1); });
+            byId("rpFirst").addEventListener("click", () => { stopReplayPlayback(); show(-1); });
+            byId("rpLast").addEventListener("click", () => { stopReplayPlayback(); show(last); });
+            byId("rpPos").addEventListener("input", (e) => { stopReplayPlayback(); show(Number(e.target.value) - 1); });
+            byId("rpSpeed").addEventListener("change", () => { if (replayTimer) { stopReplayPlayback(); play(); } });
+            log.addEventListener("click", (e) => {
+                const li = e.target.closest("li[data-step]");
+                if (li) { stopReplayPlayback(); show(Number(li.dataset.step)); }
+            });
+            show(Math.min(replayPos, last));
+        }
+
         async function openCommunityReplay(id) {
             const content = byId("featureContent");
             if (!content) return;
+            stopReplayPlayback();
+            replayPos = -1;
 
             content.innerHTML = '<div class="empty-state">Loading recording…</div>';
 
@@ -3146,6 +3896,18 @@
                 }
 
                 activeReplay = result.item;
+                replaySteps = null;
+                replayStepsError = "";
+                try {
+                    const steps = await eel.get_replay_steps(String(id))();
+                    if (steps && steps.success) {
+                        replaySteps = steps.item;
+                    } else {
+                        replayStepsError = steps?.error || "";
+                    }
+                } catch (error) {
+                    replayStepsError = String(error.message || error);
+                }
                 renderCommunityFeature();
 
             } catch (error) {
@@ -3160,6 +3922,8 @@
                 await adminRefreshCodes(true);
             } else if (activeTab === "tab-admin") {
                 updateAdminAvailability();
+                adminRefreshSettings();
+                adminRefreshOnlinePlayers();
             } else if (activeTab === "tab-ai") {
                 updateModelButton();
             } else if (activeTab === "tab-community" && currentCommunityRoute) {
@@ -3313,6 +4077,124 @@
         eel.expose(on_clear_ai_logs);
         function on_clear_ai_logs() { clearLog("aiLog"); }
 
+        async function magpieBrowse(targetId, title) {
+            const selected = await eel.browse_file(title, [["Executable", "*.exe"], ["All files", "*.*"]])();
+            if (selected) {
+                byId(targetId).value = selected;
+                if (targetId === "magpie_exe") await refreshMagpieModels();
+                // Persist the selected executable immediately to ygo3_launcher_config.json.
+                const saved = await eel.save_config(collectMagpieSettings())();
+                if (saved.success) {
+                    launcherConfig = saved.config || launcherConfig;
+                    showToast("Magpie path saved.", "success");
+                } else {
+                    showToast(saved.error || "Could not save Magpie path.", "error");
+                }
+            }
+        }
+
+        async function refreshMagpieModels() {
+            const exe = byId("magpie_exe")?.value.trim() || "";
+            const result = await eel.magpie_get_models(exe)();
+            const select = byId("magpie_model");
+            if (!select) return;
+            const previous = select.value || launcherConfig.magpie_model || "Anime4K";
+            select.replaceChildren();
+            (result.models || []).forEach(name => {
+                const option = document.createElement("option");
+                option.value = name;
+                option.textContent = name;
+                select.appendChild(option);
+            });
+            if (!result.models?.length) {
+                const option = document.createElement("option");
+                option.value = previous;
+                option.textContent = previous;
+                select.appendChild(option);
+            }
+            select.value = (result.models || []).includes(previous) ? previous : (result.models?.[0] || previous);
+            if (!result.success) showToast(result.error || "Could not load Magpie models.", "info");
+        }
+
+        let magpieStatusRefreshInFlight = false;
+        async function refreshMagpieStatus() {
+            // Prevent overlapping Eel requests when a refresh takes longer than the poll interval.
+            if (magpieStatusRefreshInFlight) return;
+            magpieStatusRefreshInFlight = true;
+            try {
+                const state = await eel.magpie_get_status()();
+                const gameState = byId("magpieGameState");
+                const appState = byId("magpieProcessState");
+                if (gameState) gameState.textContent = state.game_running ? "RUNNING" : "STOPPED";
+                if (appState) appState.textContent = state.magpie_running ? "RUNNING" : "NOT RUNNING";
+            } catch (error) {
+                // Keep the panel honest if the backend temporarily cannot be reached.
+                const gameState = byId("magpieGameState");
+                const appState = byId("magpieProcessState");
+                if (gameState) gameState.textContent = "UNKNOWN";
+                if (appState) appState.textContent = "UNKNOWN";
+                console.warn("Could not refresh Magpie runtime status:", error);
+            } finally {
+                magpieStatusRefreshInFlight = false;
+            }
+        }
+
+        function collectMagpieSettings() {
+            return {
+                magpie_game_exe: byId("magpie_game_exe").value.trim(),
+                magpie_exe: byId("magpie_exe").value.trim(),
+                magpie_model: byId("magpie_model").value.trim(),
+                magpie_hotkey: byId("magpie_hotkey").value.trim() || "Alt+Shift+A",
+                magpie_close_game_on_gui_exit: String(byId("magpie_close_game_on_gui_exit").checked),
+                magpie_close_app_on_exit: String(byId("magpie_close_app_on_exit").checked)
+            };
+        }
+
+        async function runMagpieAction(action, values) {
+            const status = byId("magpieStatus");
+            status.textContent = "Working…";
+            const result = await action(values);
+            status.textContent = result.success ? "Ready" : "Error";
+            showToast(result.success ? result.message : (result.error || "Magpie operation failed."), result.success ? "success" : "error");
+            await refreshMagpieStatus();
+            return result;
+        }
+
+        byId("browseMagpieGame")?.addEventListener("click", () => magpieBrowse("magpie_game_exe", "Select YGO3 game executable"));
+        byId("browseMagpieExe")?.addEventListener("click", () => magpieBrowse("magpie_exe", "Select Magpie.exe"));
+        byId("refreshMagpieModels")?.addEventListener("click", refreshMagpieModels);
+        byId("refreshMagpieStatus")?.addEventListener("click", refreshMagpieStatus);
+        byId("launchMagpieGame")?.addEventListener("click", async () => {
+            const settings = collectMagpieSettings();
+            const saved = await eel.save_config(settings)();
+            if (!saved.success) return showToast(saved.error || "Could not save Magpie settings.", "error");
+            launcherConfig = saved.config || launcherConfig;
+            await runMagpieAction(values => eel.magpie_launch_and_scale(values)(), settings);
+        });
+        byId("toggleMagpieScaling")?.addEventListener("click", async () => {
+            await runMagpieAction(() => eel.magpie_toggle_scaling(byId("magpie_hotkey").value.trim())(), null);
+        });
+        ["magpie_game_exe", "magpie_exe", "magpie_model", "magpie_close_game_on_gui_exit", "magpie_close_app_on_exit"].forEach(id => {
+            byId(id)?.addEventListener("change", async () => {
+                const isToggle = id === "magpie_close_game_on_gui_exit" || id === "magpie_close_app_on_exit";
+                const enabled = isToggle ? byId(id).checked : false;
+                const toggleName = id === "magpie_close_game_on_gui_exit" ? "Automatic game closing" : "Automatic Magpie closing";
+                try {
+                    const result = await eel.save_config(collectMagpieSettings())();
+                    if (!result.success) throw new Error(result.error || "Could not save Magpie settings.");
+                    launcherConfig = result.config || launcherConfig;
+                    if (isToggle) {
+                        showToast(`${toggleName} ${enabled ? "enabled" : "disabled"}.`, "success");
+                    } else if (id === "magpie_model") {
+                        showToast(`Upscaling model changed to ${byId("magpie_model").value}.`, "success");
+                    }
+                } catch (error) {
+                    showToast(`Could not save Magpie settings: ${error.message || error}`, "error");
+                    if (isToggle) byId(id).checked = !enabled;
+                }
+            });
+        });
+
         function showTab(name) {
             document.querySelectorAll(".tab").forEach(tab => tab.classList.remove("active"));
             document.querySelectorAll(".nav-button").forEach(btn => btn.classList.remove("active"));
@@ -3331,7 +4213,11 @@
 
             currentCommunityRoute = null;
             byId(`tab-${name}`)?.classList.add("active");
-            if (name === "admin") updateAdminAvailability();
+            if (name === "admin") {
+                updateAdminAvailability();
+                adminRefreshSettings();
+                adminRefreshOnlinePlayers();
+            }
             if (name === "bp") adminRefreshCodes();
             if (name === "ai") updateModelButton();
         }
@@ -3683,9 +4569,26 @@
         byId("grantBPButton")?.addEventListener("click", grantBP);
         byId("generateCardsButton")?.addEventListener("click", generateCardIds);
 
+        byId("featureContent")?.addEventListener("click", async (event) => {
+            const button = event.target.closest(".set-host-banlist");
+            if (!button) return;
+            const regulationId = button.dataset.regulationId;
+            button.disabled = true;
+            try {
+                const result = await eel.set_host_default_banlist(regulationId)();
+                if (!result || result.success !== true) throw new Error(result?.error || "Could not set the host default.");
+                showToast(result.message || "Host default banlist updated.", "success");
+                await loadCommunityFeature();
+            } catch (error) {
+                showToast(error.message || String(error), "error");
+                button.disabled = false;
+            }
+        });
+
         byId("featureReload")?.addEventListener("click", () => loadCommunityFeature());
         byId("featureSearch")?.addEventListener("input", debounce(() => renderCommunityFeature(), 120));
         byId("backToList")?.addEventListener("click", () => {
+            stopReplayPlayback();
             activeReplay = null;
             renderCommunityFeature();
         });
@@ -3952,17 +4855,146 @@
 
         byId("adminMaintStopButton")?.addEventListener("click", () => adminAction("maintenance-off", []));
 
+
+        /* ---------- LIVE SETTINGS, TITLES, AUDIT LOG ---------- */
+        async function adminRefreshSettings(quiet = true) {
+            const rows = await adminList("settings", quiet);
+            adminFill("adminSettingsBody", "adminSettingsEmpty", Array.isArray(rows) ? rows : [],
+                Array.isArray(rows) ? "The server returned no settings." : rows.error, (row) => {
+                    const tr = document.createElement("tr");
+                    const input = document.createElement("input");
+                    input.type = "number";
+                    input.className = "setting-input";
+                    input.min = row.low;
+                    input.max = row.high;
+                    input.value = row.value;
+                    const apply = async () => {
+                        if (!/^-?[0-9]+$/.test(input.value.trim())) {
+                            showToast(`${row.name} takes a whole number from ${row.low} to ${row.high}.`, "error");
+                            return;
+                        }
+                        await adminAction("set", [row.name, input.value.trim()], { refresh: [adminRefreshSettings] });
+                    };
+                    input.addEventListener("keydown", (e) => { if (e.key === "Enter") apply(); });
+                    const valueCell = document.createElement("td");
+                    valueCell.append(input);
+                    const actions = adminCell("", "actions");
+                    actions.append(
+                        adminButton("Apply", "primary", apply),
+                        adminButton("Reset", "secondary",
+                            () => adminAction("reset", [row.name], { refresh: [adminRefreshSettings] }),
+                            row.value === row.default)
+                    );
+                    tr.append(
+                        adminCell(row.name, "mono"), valueCell,
+                        adminCell(`${row.default}`, "dim mono"),
+                        adminCell(`${row.what} (${row.low}–${row.high})`, "dim"), actions
+                    );
+                    return tr;
+                });
+        }
+
+        async function adminRefreshOnlinePlayers() {
+            const list = byId("adminOnlinePlayers");
+            if (!list || !serverRunning) return;
+            const rows = await adminList("players", true);
+            list.replaceChildren(...(Array.isArray(rows) ? rows : []).map(r => {
+                const option = document.createElement("option");
+                option.value = r.id;
+                option.label = r.name;
+                return option;
+            }));
+        }
+
+        function adminShow(id, text) {
+            const out = byId(id);
+            if (out) out.textContent = text;
+        }
+
+        function adminTitleArgs(needTitle) {
+            const player = value("adminTitlePlayer");
+            const title = value("adminTitleName");
+            if (!player) {
+                showToast("Enter the player's id or name.", "error");
+                return null;
+            }
+            if (needTitle && !title) {
+                showToast("Enter a title id or part of its name.", "error");
+                return null;
+            }
+            return needTitle ? [player, title] : [player];
+        }
+
+        byId("adminSettingsRefreshButton")?.addEventListener("click", () => adminRefreshSettings(false));
+        byId("adminSettingsResetAllButton")?.addEventListener("click", async () => {
+            if (!confirm("Reset every live setting to its default?")) return;
+            await adminAction("reset", ["all"], { refresh: [adminRefreshSettings] });
+        });
+
+        byId("adminTitleGrantButton")?.addEventListener("click", async () => {
+            const args = adminTitleArgs(true);
+            if (args) await adminAction("grant-title", args);
+        });
+        byId("adminTitleRevokeButton")?.addEventListener("click", async () => {
+            const args = adminTitleArgs(true);
+            if (args) await adminAction("revoke-title", args);
+        });
+        byId("adminTitleOwnedButton")?.addEventListener("click", async () => {
+            const args = adminTitleArgs(false);
+            if (!args) return;
+            const result = await adminAction("titles", args, { toast: false });
+            if (result) adminShow("adminTitleOutput", result.message);
+        });
+        byId("adminTitleCatalogueButton")?.addEventListener("click", async () => {
+            const result = await adminAction("titles", [], { toast: false });
+            if (result) adminShow("adminTitleOutput", result.message);
+        });
+
+        byId("adminRecordsButton")?.addEventListener("click", async () => {
+            const player = value("adminRecordsPlayer");
+            if (!player) {
+                showToast("Enter the player's id or name.", "error");
+                return;
+            }
+            const result = await adminAction("records", [player], { toast: false });
+            if (result) adminShow("adminRecordsOutput", result.message);
+        });
+
+        byId("adminAuditLoadButton")?.addEventListener("click", async () => {
+            const count = value("adminAuditCount");
+            if (count && (!/^[0-9]+$/.test(count) || parseInt(count, 10) < 1)) {
+                showToast("Entries must be a whole number of at least 1.", "error");
+                return;
+            }
+            const op = value("adminAuditOp");
+            const result = await adminAction("audit", [...(count ? [count] : []), ...(op ? [op] : [])], { toast: false });
+            if (result) adminShow("adminAuditOutput", result.message);
+        });
+
         window.addEventListener("DOMContentLoaded", async () => {
             if (typeof lucide !== "undefined") {
                 lucide.createIcons();
             }
             await loadSettings();
             await refreshServerStatus();
+            await refreshMagpieStatus();
+            if (byId("magpie_exe")?.value) await refreshMagpieModels();
             byId("stopServerButton").disabled = !serverRunning;
             window.setInterval(refreshServerStatus, 3000);
+            // Process state can change outside the GUI (manual game close or crash),
+            // so poll it continuously rather than only after launcher actions.
+            window.setInterval(refreshMagpieStatus, 1500);
         });
     </script>
     <script>
+        // F11 is reserved for the game hotkey; never let the GUI/browser enter fullscreen.
+        window.addEventListener("keydown", function (e) {
+            if (e.key === "F11" || e.code === "F11") {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+            }
+        }, true);
+
         document.addEventListener("contextmenu", function (e) {
             e.preventDefault();
         });
