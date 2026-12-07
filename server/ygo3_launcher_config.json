@@ -23,5 +23,11 @@
   "npc_ai_timeout": "120",
   "gui_theme": "dark",
   "gui_font_family": "Inter",
-  "gui_font_size": "16"
+  "gui_font_size": "16",
+  "magpie_game_exe": "C:/Program Files (x86)/Konami/Yu-Gi-Oh! ONLINE 3/yo3.exe",
+  "magpie_exe": "",
+  "magpie_model": "",
+  "magpie_hotkey": "Alt+Shift+A",
+  "magpie_close_game_on_gui_exit": "true",
+  "magpie_close_app_on_exit": "true"
 }
