@@ -23,8 +23,8 @@ import pickle
 import time
 import sys
 
-# The launcher reads this process's output as UTF-8; the Windows console default (cp1252) cannot print
-# characters such as the model's non-breaking hyphen (U+2011) and made the AI decision fail.
+# The launcher expects UTF-8 output. The Windows console's default cp1252 encoding cannot represent
+# characters such as the model's non-breaking hyphen (U+2011), which previously caused AI decisions to fail.
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -36,22 +36,22 @@ import json
 import ctypes
 import re
 import secrets
+import random
 import shutil
 import sqlite3
 import threading
 import urllib.request
-import urllib.error
 
 from datetime import datetime, timedelta, timezone
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit, unquote
+from urllib.parse import urlsplit, unquote, parse_qs
 from Crypto.Cipher import Blowfish
 
 from typing import Optional
 
-# Logger for everything in this file.
+# Logger used throughout this module.
 log = logging.getLogger("ygo3.duel_engine")
 
 
@@ -168,9 +168,6 @@ def config_path(name, default, env_name=None):
     return path.resolve()
 
 
-PROJECT_DIR = APP_DIR
-
-
 # ---------------------------------------------------------------------------
 # Server directories and files
 # ---------------------------------------------------------------------------
@@ -199,11 +196,6 @@ DATA_DIR = config_path(
     "YGO3_DATA_DIR",
 )
 
-WEB_DIR = config_path(
-    "web_dir",
-    APP_DIR / "www",
-    "YGO3_WEB_DIR",
-)
 
 GAME_DIR = config_path(
     "game_dir",
@@ -257,8 +249,498 @@ if NPC_AI_TIMEOUT < 1:
     NPC_AI_TIMEOUT = 120
 
 
-# NPC AI is only usable when enabled and a model has been selected.
+# The NPC AI is available only when it is enabled and an LM Studio model has been selected.
 NPC_AI_AVAILABLE = NPC_AI_ENABLED and bool(LM_STUDIO_URL) and bool(LM_STUDIO_MODEL)
+
+# =====================================================================================================================
+# NPCs: configuration for the game's computer-controlled opponents.
+#
+# The client already defines 25 NPC characters, each with three decks. This section adds no characters or decks;
+# it supplies their names and tunes how they chat and play. A duel against NPC n uses the virtual player ID
+# A duel uses NPC_VIRTUAL_BASE + n, where n starts at NPC_FIRST_ID and advances by NPC_ID_STEP per character;
+# each character's three deck IDs are consecutive.
+# Character profile fields:
+#   id          virtual player ID of the character's first deck     name      character name and chat sender
+#   aggression  -1 (defensive) to +1 (always attacks)                caution  0 (spends freely) to 1 (conserves resources)
+#   sees        whether the character can read face-down cards      skills   flavour tags passed to the LM Studio persona
+#   style       playing style used by the LM Studio persona          voice    speaking style used by the persona
+#   lines       chat lines for greet, turn, direct attack, win and lose; {p} is replaced by the player's name
+# =====================================================================================================================
+
+NPC_VIRTUAL_BASE = (
+    0x70000000  # Offset added to an NPC's number to form its virtual player ID.
+)
+NPC_FIRST_ID = 120  # Number assigned to the first character's first deck.
+NPC_ID_STEP = 3  # Number of decks assigned to each character.
+NPC_NAME_TEXT = (
+    0x5208  # Client text ID of the first character's name (two entries per character).
+)
+NPC_DECK_TITLE = (
+    0x5FB4  # Client text ID of the first deck's title (two entries per deck).
+)
+
+NPC_CHARACTERS = [
+    dict(
+        id=1879048312,
+        name="Yami Yugi",
+        aggression=0.25,
+        caution=0.35,
+        skills=["heart_of_the_cards"],
+        style="Patient and calculating; sets traps, baits attacks and wins with a perfectly timed combo.",
+        voice="Calm, composed and quietly confident.",
+        lines=dict(
+            greet=[
+                "I accept your challenge, {p}. Let's play.",
+                "Every duel is decided by the heart of the duelist.",
+            ],
+            turn=["My move. I trust the cards.", "Let's see if you saw this coming."],
+            direct=["Your defenses are open.", "Nothing stands in the way now."],
+            win=[
+                "A fine duel. The cards chose their path.",
+                "Believe in your deck and you'll be back.",
+            ],
+            lose=[
+                "Well played, {p}. You earned it.",
+                "Your faith in your cards was stronger today.",
+            ],
+        ),
+    ),
+    dict(
+        id=1879048315,
+        name="Seto Kaiba",
+        aggression=0.85,
+        caution=0.05,
+        style="Relentless and proud; overwhelms with its strongest monsters and attacks at every opening.",
+        voice="Arrogant, cutting and impatient.",
+        lines=dict(
+            greet=["Don't waste my time, {p}.", "You're about to meet a real duelist."],
+            turn=[
+                "My turn, and it will be your last good one.",
+                "Watch closely. This is power.",
+            ],
+            direct=["Pathetic. Take it!", "No defense left. Finish!"],
+            win=[
+                "Predictable. Come back when you can keep up.",
+                "That's the gap between us.",
+            ],
+            lose=[
+                "Impossible... this isn't over.",
+                "Enjoy it, {p}. It won't happen twice.",
+            ],
+        ),
+    ),
+    dict(
+        id=1879048318,
+        name="Joey Wheeler",
+        aggression=0.55,
+        caution=0.05,
+        style="Scrappy gambler; plays on instinct, takes risks and relies on lucky draws and comebacks.",
+        voice="Loud, friendly and a little rough around the edges.",
+        lines=dict(
+            greet=[
+                "Hey {p}! Let's make this a good one!",
+                "I'm not backing down, so bring it!",
+            ],
+            turn=["Here goes nothin'!", "Time to roll the dice!"],
+            direct=["Wide open! Take this!", "Heads up, {p}, here it comes!"],
+            win=["Yeah! How'd ya like that?", "Good game, {p}. I got lucky too, ha!"],
+            lose=["Aw man, you got me!", "Nice one, {p}. I'll beat you next time."],
+        ),
+    ),
+    dict(
+        id=1879048321,
+        name="Mai Valentine",
+        aggression=0.4,
+        caution=0.25,
+        style="Graceful and tricky; mixes bait, defensive tricks and clean pressure from her Harpies.",
+        voice="Confident, teasing and elegant.",
+        lines=dict(
+            greet=[
+                "Ready to lose, {p}? I'll make it elegant.",
+                "Let's see if you can handle a lady.",
+            ],
+            turn=["My turn, darling.", "Let me show you some style."],
+            direct=["Open as a book, sweetie.", "Spread your wings, girls!"],
+            win=["Better luck next time, {p}.", "That was almost a challenge."],
+            lose=["Not bad at all. You've got style.", "Enjoy the win. I'll be back."],
+        ),
+    ),
+    dict(
+        id=1879048324,
+        name="Bandit Keith",
+        aggression=0.45,
+        caution=0.1,
+        style="Aggressive and showy; forces his way through with pressure and burn damage.",
+        voice="Cocky, swaggering and boastful.",
+        lines=dict(
+            greet=[
+                "You're up against a champion, {p}.",
+                "Hope you brought your best, kid.",
+            ],
+            turn=["Show time!", "Watch how the pros do it."],
+            direct=["Easy pickings!", "Straight through, no mercy!"],
+            win=["Too slow, kid. Better luck next time!", "That's how a pro wins."],
+            lose=[
+                "Bah! A lucky draw, that's all.",
+                "Okay, okay. You got me this time.",
+            ],
+        ),
+    ),
+    dict(
+        id=1879048327,
+        name="Maximillion Pegasus",
+        aggression=0.5,
+        caution=0.15,
+        sees=True,
+        style="Theatrical and unsettling; reads face-down cards and plays around them with Toons and tricks.",
+        voice="Silky, amused and playful, as if he already knows the ending.",
+        lines=dict(
+            greet=[
+                "Ah, {p}. Shall we play a little game?",
+                "How delightful. I do love a fresh challenger.",
+            ],
+            turn=[
+                "Oh, I know exactly what you've hidden.",
+                "Allow me to entertain you.",
+            ],
+            direct=[
+                "Wide open. How charming!",
+                "Forgive me, but you left the door open.",
+            ],
+            win=[
+                "A marvelous show, {p}. Thank you!",
+                "Splendid! Do come back sometime.",
+            ],
+            lose=[
+                "Well, well. You surprised me.",
+                "Bravo, {p}! I didn't see that coming.",
+            ],
+        ),
+    ),
+    dict(
+        id=1879048330,
+        name="Yami Bakura",
+        aggression=0.25,
+        caution=0.5,
+        style="Sly and vicious; sets up devious traps, disrupts the opponent and strikes when it hurts most.",
+        voice="Cold, mocking and menacing.",
+        lines=dict(
+            greet=[
+                "Let's play, {p}. Let's see what you're made of.",
+                "Your fear will be the best part.",
+            ],
+            turn=["Walk right into it.", "Everything is going as planned."],
+            direct=["How pitiful. Down you go.", "Did you think I'd let that slide?"],
+            win=[
+                "Oh, that was too easy.",
+                "Such a shame, {p}. Your loss is delicious.",
+            ],
+            lose=["Tch... this isn't the end.", "Enjoy it while it lasts, {p}."],
+        ),
+    ),
+    dict(
+        id=1879048333,
+        name="Yami Marik",
+        aggression=0.8,
+        caution=0.0,
+        style="Brutal and gleeful; floods the field, destroys what it can and loves punishing the opponent's life points.",
+        voice="Unhinged, cruel and gleeful.",
+        lines=dict(
+            greet=["Time to suffer, {p}!", "I've waited so long for this."],
+            turn=["Ha ha, my turn!", "Squirm for me!"],
+            direct=["Scream for me!", "Crush them all!"],
+            win=["Ha ha ha! Is that all?", "Nothing left of you, {p}."],
+            lose=["No! This can't be!", "You... you'll pay for this!"],
+        ),
+    ),
+    dict(
+        id=1879048336,
+        name="Yugi Muto",
+        aggression=-0.15,
+        caution=0.55,
+        skills=["heart_of_the_cards"],
+        style="Careful and kind; builds slowly, protects his life points and relies on trusting his deck.",
+        voice="Polite, earnest and encouraging.",
+        lines=dict(
+            greet=["Let's have a great duel, {p}!", "I'll do my best. Good luck!"],
+            turn=["Okay, here goes.", "I believe in my deck."],
+            direct=["I'm sorry, {p}, but here goes!", "Now! Attack!"],
+            win=["Thanks for the duel, {p}! That was fun.", "Phew, that was close."],
+            lose=["Great duel, {p}! You were amazing.", "You played really well!"],
+        ),
+    ),
+    dict(
+        id=1879048339,
+        name="Jaden Yuki",
+        aggression=0.5,
+        caution=0.1,
+        skills=["heart_of_the_cards"],
+        style="Creative and fearless; improvises combos and has fun taking chances for big plays.",
+        voice="Upbeat, playful and cheerful.",
+        lines=dict(
+            greet=["Get your game on, {p}!", "This is gonna be fun!"],
+            turn=["Time to get my game on!", "Let's see what I draw!"],
+            direct=["Here we go, {p}!", "Direct hit! Sweet!"],
+            win=["That was awesome, {p}! Let's go again!", "Gotcha! Good game!"],
+            lose=["Whoa, nice one, {p}!", "I lost, but that was a blast!"],
+        ),
+    ),
+    dict(
+        id=1879048342,
+        name="Chazz Princeton",
+        aggression=0.6,
+        caution=0.1,
+        style="Proud and forceful; leads with his strongest monsters and wants to win in style.",
+        voice="Boastful, snobbish and dramatic.",
+        lines=dict(
+            greet=["Prepare to be crushed, {p}!", "You're lucky I'm in a good mood."],
+            turn=["Chazz it up!", "My turn, and the show's mine."],
+            direct=["Take that!", "Out of my way, loser!"],
+            win=["Of course I won. I'm Chazz Princeton!", "Not even close, {p}."],
+            lose=["Grr... I'll get you next time!", "Beginner's luck, that's all!"],
+        ),
+    ),
+    dict(
+        id=1879048345,
+        name="Alexis Rhodes",
+        aggression=0.2,
+        caution=0.35,
+        style="Poised and tactical; keeps resources, plays around threats and strikes when it counts.",
+        voice="Cool, composed and a little teasing.",
+        lines=dict(
+            greet=["Let's make this a good one, {p}.", "I won't go easy on you."],
+            turn=["My move.", "Let's see how you handle this."],
+            direct=["Nowhere to hide.", "Sorry, {p}. Here it comes."],
+            win=["Good effort, {p}.", "That went my way."],
+            lose=["You've earned this one.", "Well played, {p}. I'll be better."],
+        ),
+    ),
+    dict(
+        id=1879048348,
+        name="Syrus Truesdale",
+        aggression=-0.3,
+        caution=0.6,
+        style="Nervous but clever; plays defensively, protects his life points and waits for a safe opening.",
+        voice="Anxious, polite and quietly determined.",
+        lines=dict(
+            greet=[
+                "Um, hi {p}. Let's do our best.",
+                "I'm a little nervous, but let's go.",
+            ],
+            turn=["Okay, okay, my turn.", "I have to be careful here."],
+            direct=["Sorry, {p}! Here it comes!", "I can do this!"],
+            win=["I won? Really?!", "Whew! That was close, {p}."],
+            lose=["Aw, I almost had it.", "Good duel, {p}. I'll keep practicing."],
+        ),
+    ),
+    dict(
+        id=1879048351,
+        name="Hell Kaiser",
+        aggression=1.0,
+        caution=0.0,
+        style="Ruthless and direct; goes all in every turn and stacks attacks to finish the duel fast.",
+        voice="Dark, grim and merciless.",
+        lines=dict(
+            greet=["Let us end this quickly, {p}.", "I show no mercy."],
+            turn=["The end begins now.", "I won't hold back."],
+            direct=["Fall.", "No escape."],
+            win=["It is over.", "That is all you are, {p}."],
+            lose=["...I see. You have power.", "This isn't over, {p}."],
+        ),
+    ),
+    dict(
+        id=1879048354,
+        name="Vellian Crowler",
+        aggression=0.3,
+        caution=0.25,
+        style="Proud and methodical; plays ancient-machine strategy and leans on his best monster.",
+        voice="Pompous, theatrical and sniffy.",
+        lines=dict(
+            greet=[
+                "Let me show you how it's done, {p}.",
+                "Prepare yourself for a lesson.",
+            ],
+            turn=["Observe, and learn.", "Class is in session."],
+            direct=["Face the consequences!", "A lesson in humility!"],
+            win=["Study harder next time, {p}.", "A predictable outcome."],
+            lose=["Unthinkable! How dare you!", "Hmph. A fluke, surely."],
+        ),
+    ),
+    dict(
+        id=1879048357,
+        name="Aster Phoenix",
+        aggression=0.4,
+        caution=0.3,
+        style="Elegant and focused; uses polished combos and keeps tight control of the board.",
+        voice="Smooth, confident and calm.",
+        lines=dict(
+            greet=["Show me what you've got, {p}.", "Let's enjoy this duel."],
+            turn=["Time to show some style.", "My turn."],
+            direct=["A clean hit.", "Right through."],
+            win=["A good duel, {p}.", "I'm glad we played."],
+            lose=["You were the better duelist today.", "Nice play, {p}."],
+        ),
+    ),
+    dict(
+        id=1879048360,
+        name="Jesse Andersen",
+        aggression=0.45,
+        caution=0.2,
+        style="Warm and intuitive; makes lively plays, summons friendly crystal beasts and shrugs off setbacks.",
+        voice="Easygoing, friendly and bright.",
+        lines=dict(
+            greet=["Let's have fun, {p}!", "I'm ready when you are!"],
+            turn=["Let's see what shines!", "Here we go!"],
+            direct=["Hope that didn't sting too much!", "Right on target!"],
+            win=["Thanks for the duel, {p}!", "That was a blast!"],
+            lose=["You got me, {p}! Great duel!", "Wow, you're good!"],
+        ),
+    ),
+    dict(
+        id=1879048363,
+        name="Yusei Fudo",
+        aggression=0.3,
+        caution=0.3,
+        skills=["heart_of_the_cards"],
+        style="Focused and efficient; chains quick Synchro plays and keeps the board tight.",
+        voice="Calm, direct and sincere.",
+        lines=dict(
+            greet=["Let's go, {p}. Give it everything.", "I'm ready."],
+            turn=["My turn. Let's do this.", "I'll tune things up."],
+            direct=["Here it comes.", "It's over!"],
+            win=["Good duel, {p}.", "Thanks. That was a good one."],
+            lose=["You earned that win.", "Nice duel, {p}. I'll train harder."],
+        ),
+    ),
+    dict(
+        id=1879048366,
+        name="Jack Atlas",
+        aggression=0.85,
+        caution=0.0,
+        style="Dominant and flashy; leads with big Synchro monsters and presses a lead without slowing.",
+        voice="Regal, loud and proud.",
+        lines=dict(
+            greet=["Behold the King, {p}!", "Only the best will do."],
+            turn=["Bow before the King!", "My turn, and it's a grand one."],
+            direct=["Feel the power!", "You can't stop a king!"],
+            win=["Of course the King wins!", "Know your place, {p}."],
+            lose=["Unacceptable! I'll be back!", "You... fought well. Just this once."],
+        ),
+    ),
+    dict(
+        id=1879048369,
+        name="Akiza Izinski",
+        aggression=0.45,
+        caution=0.15,
+        style="Intense and strategic; builds up a strong board and punishes with explosive turns.",
+        voice="Reserved, serious and sharp.",
+        lines=dict(
+            greet=["Don't hold back, {p}.", "I'll show you my power."],
+            turn=["My turn.", "Let the garden grow."],
+            direct=["It's done.", "Sorry, {p}. Here it comes."],
+            win=["I played my best.", "Thank you for the duel."],
+            lose=["You've outplayed me, {p}.", "I... respect that."],
+        ),
+    ),
+    dict(
+        id=1879048372,
+        name="Leo",
+        aggression=0.55,
+        caution=0.0,
+        style="Cheerful and bold; goes straight for attacks and big monsters and plays fast.",
+        voice="Excitable, boyish and enthusiastic.",
+        lines=dict(
+            greet=["Let's duel, {p}! I'm so pumped!", "Get ready!"],
+            turn=["My turn! Let's go!", "Here I come!"],
+            direct=["Take that!", "Boom!"],
+            win=["Yes! I did it!", "That was awesome, {p}!"],
+            lose=["Aww, you beat me!", "Let's go again, {p}!"],
+        ),
+    ),
+    dict(
+        id=1879048375,
+        name="Luna",
+        aggression=-0.2,
+        caution=0.55,
+        style="Gentle and careful; protects her life points, plays safely and waits for a clear opening.",
+        voice="Soft-spoken, sweet and careful.",
+        lines=dict(
+            greet=["Please be gentle with me, {p}.", "I'll do my best!"],
+            turn=["Okay, here I go.", "I'll be careful."],
+            direct=["Sorry, {p}!", "Here it comes!"],
+            win=["I won! Thank you, {p}!", "That was nice. Let's play again."],
+            lose=["You were really strong, {p}.", "I'll practice more."],
+        ),
+    ),
+    dict(
+        id=1879048378,
+        name="Crow Hogan",
+        aggression=0.55,
+        caution=0.1,
+        style="Quick and daring; uses fast, evasive flying monsters and goes for tempo.",
+        voice="Cocky, friendly and a bit cheeky.",
+        lines=dict(
+            greet=["Let's fly, {p}!", "Don't blink, or you'll miss me."],
+            turn=["Time to take off!", "Too slow!"],
+            direct=["Fast and clean!", "Gotcha, {p}!"],
+            win=["Ha! Too quick for ya!", "Good duel, {p}. Next time too."],
+            lose=["Whoa, you got me!", "Not bad at all, {p}."],
+        ),
+    ),
+    dict(
+        id=1879048381,
+        name="Carly Carmine",
+        aggression=0.05,
+        caution=0.25,
+        style="Cheerful and balanced; plays straightforward and steady, with nothing fancy but nothing reckless.",
+        voice="Bright, chatty and good-humored.",
+        lines=dict(
+            greet=["Hi {p}! Let's have a good one!", "No hard feelings, okay?"],
+            turn=["Okay, my turn!", "Let's see what happens!"],
+            direct=["Sorry, {p}! Direct attack!", "Here goes!"],
+            win=["Yay, I did it!", "Thanks for the duel, {p}!"],
+            lose=["Aw, you won! Good job!", "Great duel, {p}!"],
+        ),
+    ),
+    dict(
+        id=1879048384,
+        name="Kalin Kessler",
+        aggression=0.5,
+        caution=0.25,
+        style="Driven and relentless; builds a heavy board and pushes steadily until the duel is over.",
+        voice="Intense, bitter and determined.",
+        lines=dict(
+            greet=["Don't expect mercy, {p}.", "Let's see what you're made of."],
+            turn=["I'm not stopping.", "Another step closer."],
+            direct=["You're done.", "No more running."],
+            win=["I told you I would win.", "That's how it goes, {p}."],
+            lose=["...Not enough, again.", "You're strong, {p}."],
+        ),
+    ),
+]
+
+# Derived look-ups; edit NPC_CHARACTERS rather than these mappings. Each character has decks id, id + 1 and id + 2.
+NPC_PLAYER_NAMES = {
+    c["id"] + deck: c["name"] for c in NPC_CHARACTERS for deck in range(NPC_ID_STEP)
+}
+NPC_CHARACTER_STYLES = {c["name"].casefold(): c for c in NPC_CHARACTERS}
+
+
+# Return the character profile for any of its deck IDs, or None if the ID is not an NPC.
+def npc_character(virtual_id):
+    try:
+        index = (int(virtual_id) - NPC_VIRTUAL_BASE - NPC_FIRST_ID) // NPC_ID_STEP
+    except (TypeError, ValueError):
+        return None
+    return NPC_CHARACTERS[index] if 0 <= index < len(NPC_CHARACTERS) else None
+
+
+for _index, _character in enumerate(NPC_CHARACTERS):
+    if _character["id"] != NPC_VIRTUAL_BASE + NPC_FIRST_ID + NPC_ID_STEP * _index:
+        raise RuntimeError(
+            f"NPC_CHARACTERS: {_character['name']} has id {_character['id']}, "
+            f"expected {NPC_VIRTUAL_BASE + NPC_FIRST_ID + NPC_ID_STEP * _index}"
+        )
 
 if NPC_AI_ENABLED:
     if not LM_STUDIO_MODEL:
@@ -277,11 +759,12 @@ else:
 # ocgcore configuration
 # ---------------------------------------------------------------------------
 
-# ocgcore's process() status codes.
+# Status values returned by ocgcore's process() function.
 OCG_DUEL_STATUS_END = 0
 OCG_DUEL_STATUS_AWAITING = 1
 OCG_DUEL_STATUS_CONTINUE = 2
 
+TYPE_NORMAL = 0x10
 TYPE_LINK = 0x4000000
 
 DEFAULT_SCRIPT_FOLDERS = (
@@ -295,7 +778,7 @@ DEFAULT_SCRIPT_FOLDERS = (
 )
 
 
-# ocgcore message type ids (MSG_*); MSG_NAME is the reverse lookup for logging.
+# ocgcore message type IDs (MSG_*); MSG_NAME maps each ID back to its name for logging.
 MSG = dict(
     RETRY=1,
     HINT=2,
@@ -407,29 +890,27 @@ Q_LEVEL, Q_RANK, Q_ATTRIBUTE, Q_RACE = 0x10, 0x20, 0x40, 0x80
 Q_ATTACK, Q_DEFENSE, Q_BASE_ATTACK, Q_BASE_DEFENSE = 0x100, 0x200, 0x400, 0x800
 Q_REASON = 0x1000
 
-R_BATTLECMD, R_IDLECMD, R_EFFECTYN, R_YESNO, R_OPTION = range(5)
-
 
 # Raised when an ocgcore message buffer is truncated or malformed.
 class ParseError(ValueError):
     pass
 
 
-# Little-endian cursor over an ocgcore message buffer (u8/u16/u32/i32/u64/raw reads).
+# Little-endian reader for an ocgcore message buffer, with methods for u8/u16/u32/i32/u64 and raw bytes.
 class Reader:
     __slots__ = ("b", "o")
 
-    # Wraps `data`, starting at `offset`.
+    # Initialise the reader with `data` and an optional starting `offset`.
     def __init__(self, data: bytes, offset: int = 0):
         self.b = data
         self.o = offset
 
-    # Bytes left to read.
+    # Number of bytes remaining in the buffer.
     @property
     def avail(self) -> int:
         return len(self.b) - self.o
 
-    # Reads an n-byte little-endian integer, raising ParseError past the end.
+    # Advance by n bytes and return the starting offset; raise ParseError if the buffer is too short.
     def _take(self, n: int) -> int:
         if self.avail < n:
             raise ParseError("eof")
@@ -467,7 +948,7 @@ class Reader:
         return self.b[s : s + n]
 
 
-# Parses a card location (controller, location, sequence, position).
+# Read a card location: controller, location, sequence and position.
 def _loc(r: Reader) -> dict:
     controller = r.u8()
     location = r.u8()
@@ -489,7 +970,7 @@ def _loc(r: Reader) -> dict:
     }
 
 
-# True when a location is the engine's 'nowhere' placeholder.
+# Return True when the engine uses its 'nowhere' placeholder for a location.
 def _loc_empty(loc: dict) -> bool:
     return not (
         loc["controller"]
@@ -500,12 +981,12 @@ def _loc_empty(loc: dict) -> bool:
     )
 
 
-# Reads `count` records with `fn`.
+# Read `count` records by calling `fn` for each one.
 def _many(r: Reader, count, fn):
     return [fn() for _ in range(count)]
 
 
-# Parses a card reference without location (code, controller...).
+# Read a card reference without its position (code, controller, location and sequence).
 def _plain_card(r: Reader) -> dict:
     return {
         "code": r.u32(),
@@ -515,14 +996,14 @@ def _plain_card(r: Reader) -> dict:
     }
 
 
-# Parses a card code followed by its location.
+# Read a card code followed by its location details.
 def _card_loc(r: Reader) -> dict:
     d = {"code": r.u32()}
     d.update(_loc(r))
     return d
 
 
-# Parses a full MSG_RELOAD_FIELD / field snapshot into a dict.
+# Read the complete MSG_RELOAD_FIELD field snapshot into a dictionary.
 def _read_field(r: Reader) -> dict:
     flags = r.u32()
     players = []
@@ -561,8 +1042,134 @@ def _read_field(r: Reader) -> dict:
     return {"flags": flags, "players": players, "chain": chain}
 
 
-# Decodes ONE ocgcore message (by MSG_* type byte) into a dict; the big switch over every message
-# layout.
+# --- SELECT_IDLECMD / SELECT_BATTLECMD: effect `sequence` field width -------------------------------
+# Some ProjectIgnis-generation cores write an activatable effect's
+# sequence as a u32 in the idle `activates` and battle `chains` lists (19 bytes per entry), but as
+# a u8 in the battle `attacks` and idle `pos_changes` lists. Reading an effect sequence as a u8
+# when the core wrote a u32 shifts the parser by four bytes per entry. Subsequent fields are then misread,
+# which can clear the to_bp/to_ep/shuffle flags and leave the player unable to enter Battle Phase or end the
+# turn; a battle command may fail to parse altogether. The mismatch is only visible when an effect is available;
+# without activatable cards, both layouts consume the same number of bytes.
+# Each message arrives in a frame with a known length, so the correct layout consumes the entire frame.
+# Try the most recently successful layout first, then fall back to the alternative if it does not fit.
+_EFFECT_SEQUENCE_WIDE = True
+_LAYOUT_WARNED = set()
+
+
+def _effect_sequence(r: Reader, wide: bool):
+    return r.u32() if wide else r.u8()
+
+
+def _read_battlecmd(r: Reader, m: dict, wide: bool) -> dict:
+    m["player"] = r.u8()
+    m["chains"] = _many(
+        r,
+        r.u32(),
+        lambda: {
+            "code": r.u32(),
+            "controller": r.u8(),
+            "location": r.u8(),
+            "sequence": _effect_sequence(r, wide),
+            "description": r.u64(),
+            "client_mode": r.u8(),
+        },
+    )
+    m["attacks"] = _many(
+        r,
+        r.u32(),
+        lambda: {
+            "code": r.u32(),
+            "controller": r.u8(),
+            "location": r.u8(),
+            "sequence": r.u8(),
+            "can_direct": r.u8() != 0,
+        },
+    )
+    m["to_m2"], m["to_ep"] = r.u8() != 0, r.u8() != 0
+    return m
+
+
+def _read_idlecmd(r: Reader, m: dict, wide: bool) -> dict:
+    m["player"] = r.u8()
+    m["summons"] = _many(r, r.u32(), lambda: _plain_card(r))
+    m["special_summons"] = _many(r, r.u32(), lambda: _plain_card(r))
+    m["pos_changes"] = _many(
+        r,
+        r.u32(),
+        lambda: {
+            "code": r.u32(),
+            "controller": r.u8(),
+            "location": r.u8(),
+            "sequence": r.u8(),
+        },
+    )
+    m["monster_sets"] = _many(r, r.u32(), lambda: _plain_card(r))
+    m["spell_sets"] = _many(r, r.u32(), lambda: _plain_card(r))
+    m["activates"] = _many(
+        r,
+        r.u32(),
+        lambda: {
+            "code": r.u32(),
+            "controller": r.u8(),
+            "location": r.u8(),
+            "sequence": _effect_sequence(r, wide),
+            "description": r.u64(),
+            "client_mode": r.u8(),
+        },
+    )
+    m["to_bp"], m["to_ep"], m["shuffle"] = (r.u8() != 0, r.u8() != 0, r.u8() != 0)
+    return m
+
+
+def _read_with_effect_layout(r: Reader, m: dict, reader):
+    """Read a command prompt using the effect-sequence width that consumes the entire frame."""
+    global _EFFECT_SEQUENCE_WIDE
+    start = r.o
+    preferred = _EFFECT_SEQUENCE_WIDE
+    for wide in (preferred, not preferred):
+        r.o = start
+        try:
+            parsed = reader(r, dict(m), wide)
+        except ParseError:
+            continue
+        if r.avail == 0:
+            if wide != preferred:
+                _EFFECT_SEQUENCE_WIDE = wide
+                log.warning(
+                    "[Core] %s: this core writes an effect's sequence as a %s; reading it that way from now on",
+                    MSG_NAME.get(m["type"], m["type"]),
+                    "u32" if wide else "u8",
+                )
+            return parsed
+    # If neither width consumes the whole frame, retain the preferred layout (leaving any trailing bytes unread) and warn.
+    r.o = start
+    parsed = reader(r, dict(m), preferred)
+    _warn_layout(m["type"], r.avail)
+    return parsed
+
+
+def _warn_layout(msg_type, unread):
+    """Log once per message type when the parser and core disagree about a message layout."""
+    if msg_type in _LAYOUT_WARNED:
+        return
+    _LAYOUT_WARNED.add(msg_type)
+    if unread < 0:
+        log.warning(
+            "[Core] %s could not be read: this core's layout of the message differs from the parser's "
+            "(this is logged once per message type)",
+            MSG_NAME.get(msg_type, msg_type),
+        )
+        return
+    log.warning(
+        "[Core] %s left %d bytes unread: this core's layout of the message differs from the parser's, "
+        "so fields after the mismatch are wrong (this is logged once per message type)",
+        MSG_NAME.get(msg_type, msg_type),
+        unread,
+    )
+
+
+# Decode one ocgcore message, using its MSG_* type byte to select the corresponding wire layout.
+# Each branch below reads the fields defined for that message type.
 def read_message(r: Reader):
     t = r.u8()
     m: dict = {"type": t}
@@ -578,62 +1185,9 @@ def read_message(r: Reader):
         m["player"], m["reason"] = r.u8(), r.u8()
         return m
     if t == MSG["SELECT_BATTLECMD"]:
-        m["player"] = r.u8()
-        m["chains"] = _many(
-            r,
-            r.u32(),
-            lambda: {
-                "code": r.u32(),
-                "controller": r.u8(),
-                "location": r.u8(),
-                "sequence": r.u32(),
-                "description": r.u64(),
-                "client_mode": r.u8(),
-            },
-        )
-        m["attacks"] = _many(
-            r,
-            r.u32(),
-            lambda: {
-                "code": r.u32(),
-                "controller": r.u8(),
-                "location": r.u8(),
-                "sequence": r.u8(),
-                "can_direct": r.u8() != 0,
-            },
-        )
-        m["to_m2"], m["to_ep"] = r.u8() != 0, r.u8() != 0
-        return m
+        return _read_with_effect_layout(r, m, _read_battlecmd)
     if t == MSG["SELECT_IDLECMD"]:
-        m["player"] = r.u8()
-        m["summons"] = _many(r, r.u32(), lambda: _plain_card(r))
-        m["special_summons"] = _many(r, r.u32(), lambda: _plain_card(r))
-        m["pos_changes"] = _many(
-            r,
-            r.u32(),
-            lambda: {
-                "code": r.u32(),
-                "controller": r.u8(),
-                "location": r.u8(),
-                "sequence": r.u8(),
-            },
-        )
-        m["monster_sets"] = _many(r, r.u32(), lambda: _plain_card(r))
-        m["spell_sets"] = _many(r, r.u32(), lambda: _plain_card(r))
-        m["activates"] = _many(
-            r,
-            r.u32(),
-            lambda: {
-                "code": r.u32(),
-                "controller": r.u8(),
-                "location": r.u8(),
-                "sequence": r.u32(),
-                "description": r.u64(),
-                "client_mode": r.u8(),
-            },
-        )
-        m["to_bp"], m["to_ep"], m["shuffle"] = (r.u8() != 0, r.u8() != 0, r.u8() != 0)
-        return m
+        return _read_with_effect_layout(r, m, _read_idlecmd)
     if t == MSG["SELECT_EFFECTYN"]:
         m["player"], m["code"] = r.u8(), r.u32()
         m.update(_loc(r))
@@ -750,8 +1304,10 @@ def read_message(r: Reader):
         m["deck_size"] = size
         data = r.raw(r.u32())
         m["returned_to_extra"] = [
-            i for i in range(size) if data[i // 8] & (1 << (i % 8))
-        ]
+            i
+            for i in range(size)
+            if i // 8 < len(data) and data[i // 8] & (1 << (i % 8))
+        ]  # a shorter mask than the deck's size is not an error
         return m
     if t == MSG["SHUFFLE_SET_CARD"]:
         m["location"] = r.u8()
@@ -875,7 +1431,10 @@ def read_message(r: Reader):
         m["player"], m["count"], m["available"] = r.u8(), r.u8(), r.u64()
         return m
     if t == MSG["ANNOUNCE_ATTRIB"]:
-        m["player"], m["count"], m["available"] = r.u8(), r.u8(), r.u32()
+        m["player"], m["count"] = r.u8(), r.u8()
+        # The mask of Attributes the player may name: a u32 in the core reads as a u8 (the
+        # mask has seven bits, so either holds it). The frame's length says which this core writes.
+        m["available"] = r.u32() if r.avail >= 4 else r.u8()
         return m
     if t in (MSG["ANNOUNCE_CARD"], MSG["ANNOUNCE_NUMBER"]):
         m["player"] = r.u8()
@@ -912,7 +1471,7 @@ def read_message(r: Reader):
     return None
 
 
-# Splits an engine output buffer into messages; `strict` raises on a bad one, else stops quietly.
+# Split an engine output buffer into messages. In strict mode, raise on malformed data; otherwise stop at the first error.
 def parse_messages(buf: bytes, strict: bool = True) -> list[dict]:
     out = []
     r = Reader(buf)
@@ -927,17 +1486,28 @@ def parse_messages(buf: bytes, strict: bool = True) -> list[dict]:
         except ParseError:
             if strict:
                 raise
+            _warn_layout(
+                body[0], -1
+            )  # The message could not be decoded; report it once rather than returning a silent placeholder.
+            msg = None
+        except (IndexError, KeyError, ValueError, struct.error) as exc:
+            # A message with an unexpected layout must not cause the entire batch to fail.
+            if strict:
+                raise ParseError(f"{MSG_NAME.get(body[0], body[0])}: {exc!r}")
+            _warn_layout(body[0], -1)
             msg = None
         if msg is None:
             if strict and body[0] not in MSG_NAME:
                 raise ParseError(f"unknown message type {body[0]}")
             out.append({"type": body[0], "unparsed": body})
             continue
-        if strict and sub.avail:
-            raise ParseError(
-                f"{MSG_NAME.get(msg['type'], msg['type'])}: "
-                f"{sub.avail} unread bytes"
-            )
+        if sub.avail:
+            if strict:
+                raise ParseError(
+                    f"{MSG_NAME.get(msg['type'], msg['type'])}: "
+                    f"{sub.avail} unread bytes"
+                )
+            _warn_layout(msg["type"], sub.avail)
         out.append(msg)
     return out
 
@@ -947,8 +1517,8 @@ def _i32(v):
     return struct.pack("<i", v)
 
 
-# Builds the response to an idle/battle command prompt: action in the high bits, card index in the
-# low.
+# Build an idle/battle command response: the action occupies the high bits and the card index the
+# low bits.
 def resp_idle(action: int, index: int = 0) -> bytes:
     return _i32(action | (index << 16))
 
@@ -1022,11 +1592,7 @@ def resp_number(value: int) -> bytes:
     return _i32(value)
 
 
-resp_card_code = resp_number
-resp_rps = resp_number
-
-
-# ctypes mirror of the engine's query request structure.
+# ctypes representation of the engine's card-query request structure.
 class OCG_QueryInfo(ctypes.Structure):
     _fields_ = [
         ("flags", ctypes.c_uint32),
@@ -1037,7 +1603,7 @@ class OCG_QueryInfo(ctypes.Structure):
     ]
 
 
-# Declares argument/return types of the engine's card-query functions.
+# Declare the argument and return types for the engine's card-query functions.
 def bind_queries(dll) -> None:
     if getattr(dll, "_ygo3_query_bound", False):
         return
@@ -1054,7 +1620,7 @@ def bind_queries(dll) -> None:
     dll._ygo3_query_bound = True
 
 
-# Decodes the byte blob the engine returns for a card query (flag-driven fields).
+# Decode the engine's card-query result; the fields present depend on the query flags.
 def _read_query(r: Reader):
     out = {}
     while r.avail > 0:
@@ -1106,26 +1672,7 @@ def _read_query(r: Reader):
     return out
 
 
-# Queries one card's fields (code, position, level, ATK...) from the live duel.
-def query_card(
-    dll,
-    handle,
-    flags: int,
-    controller: int,
-    location: int,
-    sequence: int,
-    overlay: int = 0,
-):
-    bind_queries(dll)
-    info = OCG_QueryInfo(flags, controller, location, sequence, overlay)
-    length = ctypes.c_uint32(0)
-    ptr = dll.OCG_DuelQuery(handle, ctypes.byref(length), ctypes.byref(info))
-    if not ptr or not length.value:
-        return None
-    return _read_query(Reader(ctypes.string_at(ptr, length.value)))
-
-
-# Queries every card in one location (e.g. a player's monster zones).
+# Query every card in a location, such as a player's Monster Zone.
 def query_location(dll, handle, flags: int, controller: int, location: int):
     bind_queries(dll)
     info = OCG_QueryInfo(flags, controller, location, 0, 0)
@@ -1146,7 +1693,7 @@ MONSTER_STATS = (
 )
 
 
-# Both players' monsters on the field with their stats.
+# Return both players' fielded monsters, including their stats.
 def field_monsters(dll, handle) -> list[dict]:
     out = []
     for controller in (0, 1):
@@ -1157,17 +1704,6 @@ def field_monsters(dll, handle) -> list[dict]:
                 continue
             out.append({"controller": controller, "sequence": seq, **card})
     return out
-
-
-# Fetches the engine's 'reason' flags for a card that just moved.
-def move_reason(dll, handle, move: dict) -> int:
-    to = move["to"]
-    if not to["location"] or (to["location"] & LOC_OVERLAY):
-        return 0
-    card = query_card(
-        dll, handle, Q_REASON, to["controller"], to["location"], to["sequence"]
-    )
-    return int((card or {}).get("reason", 0))
 
 
 PROMPTS = frozenset(
@@ -1197,86 +1733,9 @@ PROMPTS = frozenset(
     )
 )
 
-STATUS_END, STATUS_AWAITING, STATUS_CONTINUE = 0, 1, 2
-
-
-# Result of one engine step: parsed events, the prompt (if any) and end/winner info.
-class Step:
-    __slots__ = ("events", "prompt", "ended", "retry", "winner", "reason")
-
-    # Starts an empty step.
-    def __init__(self):
-        self.events: list[dict] = []
-        self.prompt: dict | None = None
-        self.ended = False
-        self.retry = False
-        self.winner = None
-        self.reason = None
-
-    # Compact debug text listing event names and the prompt.
-    def __repr__(self):
-        names = [MSG_NAME.get(e["type"], e["type"]) for e in self.events]
-        p = MSG_NAME.get(self.prompt["type"]) if self.prompt else None
-        return f"<Step events={names} prompt={p} ended={self.ended}>"
-
-
-# Drives a NativeDuel step by step, turning raw output into Step objects.
-class DuelDriver:
-    # Binds the driver to a native duel.
-    def __init__(self, native):
-        self.native = native
-        self.dll = native.engine.dll
-        bind_queries(self.dll)
-        self.finished = False
-        self.last_prompt: dict | None = None
-
-    # The underlying native duel handle.
-    @property
-    def handle(self):
-        return self.native.handle
-
-    # Parses the engine's raw output into a Step, noting prompts and the end of the duel.
-    def _collect(self, status: int, raw: bytes) -> Step:
-        step = Step()
-        for msg in parse_messages(raw):
-            t = msg["type"]
-            if t == MSG["RETRY"]:
-                step.retry = True
-            elif t in PROMPTS:
-                step.prompt = msg
-            else:
-                step.events.append(msg)
-                if t == MSG["WIN"]:
-                    step.winner, step.reason = msg["player"], msg["reason"]
-                    step.ended = True
-        if status == STATUS_END:
-            step.ended = True
-        if step.ended:
-            step.prompt = None
-            self.finished = True
-        elif step.prompt is not None:
-            self.last_prompt = step.prompt
-        return step
-
-    # Advances the engine until it needs an answer or ends.
-    def step(self) -> Step:
-        status, raw = self.native.process_until_waiting()
-        return self._collect(status, raw)
-
-    # Feeds a response to the pending prompt and advances.
-    def answer(self, response: bytes) -> Step:
-        if self.finished:
-            raise RuntimeError("the duel has ended")
-        status, raw = self.native.respond_and_process(response)
-        return self._collect(status, raw)
-
-    # Monsters currently on the field.
-    def monsters(self) -> list[dict]:
-        return field_monsters(self.dll, self.handle)
-
 
 # --- Protocol and server settings -----------------------------------------------
-# All network addresses and ports are supplied by ygo3_launcher_config.json.
+# Network addresses and ports are read from ygo3_launcher_config.json.
 HOST = str(config_required("host"))
 FRONT_ADDRESS = str(config_required("front_address"))
 GATE_PORT = config_required_int("gate_port")
@@ -1333,19 +1792,6 @@ PREMIUM = int(os.getenv("YGO3_PREMIUM", "1") or 1)
 # NULL and the client crashes (0x485CA1). 2037-12-31 23:59:59 is the last day a 32-bit time_t holds and
 
 PREMIUM_EXPIRE = os.getenv("YGO3_PREMIUM_EXPIRE", "2037-12-31 23:59:59")
-
-# item_type of the entries on the Special Packs shelf (0x1C2E). The docs say item_type < 3 go on the
-# shelves and higher ones only fill the Purchase screen. 10 (the AddEventPack kind) is what enabled the
-# Special Packs button in testing; 0 made it worse. YGO3_SPECIAL_ITEM_TYPE overrides it.
-SPECIAL_ITEM_TYPE = int(os.getenv("YGO3_SPECIAL_ITEM_TYPE", "10") or 10)
-
-# pack_type values listed on the Special Packs tab (0x1C2E). Unknown until the data is inspected:
-# the server logs a histogram of the pack_type values it loads. Set YGO3_SPECIAL_PACK_TYPES="2,3".
-SPECIAL_PACK_TYPES = {
-    int(x)
-    for x in os.getenv("YGO3_SPECIAL_PACK_TYPES", "4").split(",")
-    if x.strip().lstrip("-").isdigit()
-}
 
 
 def premium_fields(dpoints, got=0):
@@ -1467,19 +1913,20 @@ STARTER_DECK_NAME = "Starter Deck"
 GRANT_STARTER_DECK = True
 GRANT_OFFICIAL_DECKS = True
 
+# Official NPC deck order used by the pre-duel deck chooser.
+# The starter deck is inserted after the three Jaden decks in deck_list().
 OFFICIAL_DECKS = (
-    (121, "Yugi"),
-    (147, "Jaden"),
-    (171, "Yusei"),
-    (120, "Yugi"),
-    (148, "Jaden"),
-    (172, "Yusei"),
-    (122, "Yugi"),
-    (149, "Jaden"),
-    (173, "Yusei"),
+    (147, "Jaden"),  # Elemental Heroes on parade!
+    (148, "Jaden"),  # New Powers
+    (149, "Jaden"),  # Solidarity of the Elemental Heroes
+    (121, "Yugi"),  # Attack of the Ancients
+    (120, "Yugi"),  # Miracle Magic
+    (122, "Yugi"),  # Slifer the Lightning
+    (171, "Yusei"),  # Evolving Bonds
+    (172, "Yusei"),  # Power of Bonds
+    (173, "Yusei"),  # Regained Bonds
 )
 
-NPC_DECK_TITLE = 0x5FB4
 NEVER_ALLOWED_CARDS = (5280, 5434, 6276)
 
 logging.basicConfig(
@@ -1600,7 +2047,6 @@ class CardDatabase:
             )
         else:
             try:
-                import json
 
                 payload = json.loads(mapping_file.read_text(encoding="utf-8"))
                 for entry in payload.get("data", []):
@@ -1842,17 +2288,6 @@ class NativeDuel:
             return b""
         return ctypes.string_at(pointer, length.value)
 
-    # Same, parsed into dicts.
-    def get_parsed_messages(self) -> list[dict]:
-        raw_bytes = self.get_message()
-        if not raw_bytes:
-            return []
-        try:
-            return parse_messages(raw_bytes, strict=False)
-        except ParseError:
-            log.exception("Failed to parse OCG message bytes")
-            return []
-
     # Hands the engine the answer to its pending prompt.
     def set_response(self, response: bytes):
         self._check_alive()
@@ -1946,6 +2381,7 @@ class DuelEngine:
         self.dll = ctypes.CDLL(str(self.dll_path))
         self._bind_api()
         self.database = CardDatabase(database_path)
+        self._missing_scripts = set()
         self.major, self.minor = self.get_version()
         log.info("Loaded OCG core version %d.%d", self.major, self.minor)
 
@@ -2067,6 +2503,17 @@ class DuelEngine:
                 return candidate
         return None
 
+    # True when "c<passcode>.lua" belongs to a Normal Monster (they have no script).
+    def _is_normal_monster(self, script_name: str) -> bool:
+        match = re.fullmatch(r"c(\d+)\.lua", script_name)
+        if not match:
+            return False
+        try:
+            row = self.database.get_card(int(match.group(1)))
+        except Exception:
+            return False
+        return row is not None and bool(int(row["type"]) & TYPE_NORMAL)
+
     # Builds the callback ocgcore uses to load Lua scripts.
     def _make_script_reader(self):
         def read_script(payload, duel_handle, name):
@@ -2077,8 +2524,14 @@ class DuelEngine:
                 script_path = self._find_script(script_name)
 
                 if script_path is None:
-                    if script_name != "c0.lua":
-                        log.warning("Lua script not found: %s", script_name)
+                    if (
+                        script_name != "c0.lua"
+                        and script_name not in self._missing_scripts
+                    ):
+                        self._missing_scripts.add(script_name)
+                        # Normal Monsters have no script, so ocgcore asking for one is expected.
+                        if not self._is_normal_monster(script_name):
+                            log.warning("Lua script not found: %s", script_name)
                     return 0
 
                 script_bytes = script_path.read_bytes()
@@ -2421,6 +2874,7 @@ class DuelManager:
                 "npc_seat": npc_seat,
                 "npc_controlled": (npc_player_id is not None),
                 "initial_processed": True,
+                "engine_options": dict(engine_options),
             }
 
         log.info(
@@ -2542,171 +2996,6 @@ class FrontMatchmakingRouter:
             self.default_duel_port,
         )
 
-    # A host puts up a challenge (replacing their previous one); False if they are already in a
-    # duel.
-    def handle_host_challenge(self, player_id, fields):
-        player_id = int(player_id)
-
-        if player_id <= 0:
-            raise ValueError("Invalid player ID")
-
-        if not isinstance(fields, dict):
-            raise TypeError("Challenge fields must be a dictionary")
-
-        if self.duel_manager.find_duel_for_player(player_id):
-            log.warning(
-                "Player %d cannot host a challenge while in a duel",
-                player_id,
-            )
-            return False
-
-        with self.lock:
-            old_host = self.player_challenges.get(player_id)
-
-            if old_host is not None:
-                self.challenges.pop(old_host, None)
-
-            self.challenges[player_id] = {
-                "host_id": player_id,
-                "fields": dict(fields),
-                "created": time.time(),
-            }
-
-            self.player_challenges[player_id] = player_id
-
-        log.info("Player %d registered a duel challenge", player_id)
-        return True
-
-    # A challenger answers a host's challenge; on accept creates the duel and returns its id.
-    def handle_accept_reject_challenge(
-        self,
-        player_id,
-        host_id,
-        accept,
-        deck_payload,
-    ):
-        player_id = int(player_id)
-        host_id = int(host_id)
-
-        if player_id <= 0 or host_id <= 0:
-            return None
-
-        if player_id == host_id:
-            log.warning("Player cannot accept their own challenge")
-            return None
-
-        with self.lock:
-            challenge = self.challenges.get(host_id)
-
-            if challenge is None:
-                log.warning(
-                    "Player %d attempted to respond to nonexistent "
-                    "challenge from %d",
-                    player_id,
-                    host_id,
-                )
-                return None
-
-            if not accept:
-                self.challenges.pop(host_id, None)
-                self.player_challenges.pop(host_id, None)
-
-                log.info(
-                    "Player %d rejected challenge from %d",
-                    player_id,
-                    host_id,
-                )
-                return None
-
-            if self.duel_manager.find_duel_for_player(host_id):
-                log.warning("Host %d is already in a duel", host_id)
-                return None
-
-            if self.duel_manager.find_duel_for_player(player_id):
-                log.warning("Player %d is already in a duel", player_id)
-                return None
-
-            host_session = STATE.online.get(host_id)
-
-            if host_session is None:
-                log.warning("Challenge host %d is offline", host_id)
-                self.challenges.pop(host_id, None)
-                self.player_challenges.pop(host_id, None)
-                return None
-
-            host_player = host_session.player()
-
-            if host_player is None:
-                return None
-
-            host_decks = host_player.get("decks", [])
-
-            if host_decks:
-                selected_deck = host_decks[0]
-
-                host_deck = {
-                    "main": list(selected_deck.main),
-                    "extra": list(selected_deck.extra),
-                    "side": list(selected_deck.side),
-                }
-            else:
-                if GAME.starter_deck is None:
-                    log.warning("Host %d has no usable deck", host_id)
-                    return None
-
-                host_deck = preset_payload(GAME.starter_deck)
-
-            if not isinstance(deck_payload, dict):
-                log.warning(
-                    "Invalid challenger deck payload from %d",
-                    player_id,
-                )
-                return None
-
-            try:
-                duel_id = self.duel_manager.create_duel(
-                    player1_id=host_id,
-                    player2_id=player_id,
-                    deck1=host_deck,
-                    deck2=deck_payload,
-                )
-            except Exception:
-                log.exception(
-                    "Failed to create duel between %d and %d",
-                    host_id,
-                    player_id,
-                )
-                return None
-
-            self.challenges.pop(host_id, None)
-            self.player_challenges.pop(host_id, None)
-            self.player_challenges.pop(player_id, None)
-
-            log.info(
-                "Matchmaking created duel %s: %d vs %d",
-                duel_id,
-                host_id,
-                player_id,
-            )
-
-            return duel_id
-
-    # Frames the 0x1839 message announcing a duel's server address.
-    def build_connection_packet(self, duel_id):
-        duel = self.duel_manager.get_duel(duel_id)
-
-        if duel is None:
-            raise KeyError(f"Unknown duel: {duel_id}")
-
-        fields, items = duel_announce_payload(
-            self.default_duel_host,
-            self.default_duel_port,
-            zlib.crc32(duel_id.encode("ascii")) & 0x7FFFFFFF,
-            "Duelist",
-        )
-        message = make_reply(0x1839, fields, items)
-        return encode_frame(message)
-
     # Drops a player's challenges (they went away).
     def remove_player(self, player_id):
         player_id = int(player_id)
@@ -2781,14 +3070,6 @@ class ServerStore:
                     pass
 
 
-# BP awarded for a duel result: 100 for a win, 50 for a draw, 30 otherwise.
-def duel_bp(result: int = 1) -> int:
-    return {
-        1: 100,
-        3: 50,
-    }.get(int(result), 30)
-
-
 # A data-file text field as str (the decoder may hand back bytes or None).
 def _text_field(value, default="noImage"):
     if isinstance(value, bytes):
@@ -2833,7 +3114,7 @@ def split_tiers(cards):
 
 # Opens one pack: COMMONS (4) random cards of the first tier plus one from a random higher tier;
 # returns CARD rows.
-def open_shop_pack(pack, rng_seed=0):
+def open_shop_pack(pack):
     if pack is None or not pack.tiers:
         return []
 
@@ -2865,7 +3146,9 @@ EXCHANGE_COST = 10
 RENTAL_POOL = 10000
 RENTAL_CARDS = 5
 RENTAL_BP = 100
-RENTAL_DAYS = 7
+SHOP_RENTAL_DAYS = (
+    7  # was a second RENTAL_DAYS that replaced the lender's tuple of terms
+)
 
 
 def pool_rows(pack):
@@ -2878,7 +3161,9 @@ def exchange_packs():
     return [
         p
         for p in (getattr(GAME, "packs", []) or [])
-        if int(p.id) in EXCHANGE_POOLS and pool_rows(p)
+        if int(p.id) in EXCHANGE_POOLS
+        and int(getattr(p, "pack_type", 0)) == 4
+        and pool_rows(p)
     ]
 
 
@@ -3340,6 +3625,13 @@ class ServerState:
         self.bp_codes = {}
         self.mutes = {}
         self.news = None
+        # Player reports, the next report number and the banlist the game logs in with (None: login_regulation()),
+        # the official events, the Championships.
+        self.reports = []
+        self.next_report_id = 1
+        self.login_regulation = None
+        self.official_events = {}
+        self.championships = {}
 
         # Transient (never saved, they die with the connections):
         # pending team invitations {invitee: inviter}, pending trade and
@@ -3384,6 +3676,11 @@ class ServerState:
             "bp_codes": self.bp_codes,
             "mutes": self.mutes,
             "news": self.news,
+            "reports": self.reports,
+            "next_report_id": self.next_report_id,
+            "login_regulation": self.login_regulation,
+            "official_events": self.official_events,
+            "championships": self.championships,
             # Only the open events survive; their runtime part is dropped.
             "user_events": {
                 event_id: {k: v for k, v in event.items() if k != "run"}
@@ -3418,13 +3715,6 @@ class ServerState:
             player = account.find_player(player_id)
             if player is not None:
                 return player
-        return None
-
-    # The account owning this player id, or None.
-    def account_for_player(self, player_id):
-        for account in self.accounts.values():
-            if account.find_player(player_id):
-                return account
         return None
 
     # Queues a message to a player's online session (no-op if offline).
@@ -3868,12 +4158,6 @@ def request_evaluations(first_id, second_id):
 # ===========================================================================
 
 
-def set_round_delay(seconds):
-    """Sets the wait between two rounds (seconds; 0 pairs at once)."""
-    global ROUND_DELAY
-    ROUND_DELAY = float(seconds)
-
-
 def uev_run(event):
     """The runtime part of an event, created on first use."""
     return event.setdefault(
@@ -3953,8 +4237,8 @@ def uev_new(host_id, fields):
         "duel_time_turn": number("duel_time_turn", 180, 10, 3600),
         "duel_time_total": number("duel_time_total", DUEL_TOTAL_TIME, 10, 7200),
         "duel_lp_start": number("duel_lp_start", 8000, 100, 99999),
-        "regulation_id": number("regulation_id", REGULATION_ID, 0, 0xFFFF)
-        or REGULATION_ID,
+        "regulation_id": number("regulation_id", login_regulation(), 0, 0xFFFF)
+        or login_regulation(),
         "join_max": number("join_max", 0, 0, 0xFFFF),
         "status": USER_EVENT_OPEN,
         "entrants": [],
@@ -4164,15 +4448,6 @@ def uev_duel_began(duel_id):
             run["status"] = 7
             uev_refresh(event, (6,))
         return True
-    return False
-
-
-def uev_match_finished(duel_id, winner_id=None):
-    """A match's result by its duel id (None = a draw). True if it was an event's."""
-    for event in list(STATE.user_events.values()):
-        run = event.get("run")
-        if run and duel_id in run["duels"]:
-            return uev_record_result(event, duel_id, winner_id)
     return False
 
 
@@ -4412,6 +4687,8 @@ def player_left(player_id):
     and when their character is deleted.
     """
     drop_invites(player_id)
+    auto_cancel(player_id)
+    host_left(player_id)
     scene = STATE.scenes.get(player_id)
     if scene is not None:
         scene_end(scene, notify=scene_partner(scene, player_id))
@@ -4431,6 +4708,8 @@ class Card:
     attribute: int
     race: int
     name: str
+    kind: int = 0  # the card table's type (bits 3-7 of its second word)
+    art: int = 0  # which artwork of the card
 
 
 # A built-in deck (starter, structure, NPC): main/extra/side rows.
@@ -4443,6 +4722,8 @@ class PresetDeck:
     extra: list = field(default_factory=list)
     side: list = field(default_factory=list)
     image: str = "noImage"
+    released: str = ITEM_DATE
+    modified: str = ITEM_DATE
 
     # Every row of the deck in one list.
     def cards(self):
@@ -4455,6 +4736,7 @@ class Regulation:
     regulation_id: int
     lists: list
     default_limit: int = 3
+    name_id: int = 0
 
     # How many copies of a card the regulation allows.
     def limit(self, cid):
@@ -4665,6 +4947,8 @@ def parse_card_table(prop, index, names):
             attribute=(b >> 8) & 0xF,
             race=(b >> 19) & 0x1F,
             name=name,
+            kind=(b >> 3) & 0x1F,
+            art=(b >> 27) & 7,
         )
     return cards
 
@@ -4697,11 +4981,11 @@ class GameData:
         self.texts = {}
         self.packs = []
         self.structure_decks = []
-        self.protectors = []
         self.avatar_items = []
         self.protector_items = []
         self.starter_deck = None
         self.official_decks = []
+        self.countries = []  # the flags the game has
 
     # True once the card table is present.
     @property
@@ -4738,6 +5022,7 @@ class GameData:
                         for key in ("card0", "card1", "card2", "card3")
                     ],
                     default_limit=as_int(fields.get("addition_card"), 3),
+                    name_id=as_int(fields.get("name_id")),
                 )
             )
         data.regulations.sort(key=lambda r: r.regulation_id)
@@ -4751,12 +5036,16 @@ class GameData:
                 extra=u16_list(fields, "extra"),
                 side=u16_list(fields, "side"),
                 image=_text_field(fields.get("deck_image")),
+                released=_text_field(fields.get("created"), ITEM_DATE),
+                modified=_text_field(fields.get("modified"), ITEM_DATE),
             )
             data.decks.append(deck)
             # Structure decks SD001-SD005 are the deck_type 1 recipes that carry their own box art
             # (decks 1-3 are art-less starters). The client's STRUCTURE DECK tab lists item_type 1.
             if deck.kind == 1 and deck.image not in ("", "noImage"):
-                data.structure_decks.append(ShopDeck(deck=deck))
+                data.structure_decks.append(
+                    ShopDeck(released=deck.released, modified=deck.modified, deck=deck)
+                )
 
         log.info(
             "[GameData] deck_type 1 recipes: %s",
@@ -4785,76 +5074,51 @@ class GameData:
                     len(deck.main),
                 )
 
-        pack_paths = [
-            p
-            for p in ypk.entries
-            if any(folder in str(p).lower() for folder in ("data", "package"))
-            and str(p).lower().endswith((".y3a", ".y3p", ".y3d"))
-        ]
-
-        if not pack_paths:
-            pack_paths = [
-                p
-                for p in ypk.entries
-                if str(p).lower().endswith((".y3a", ".y3p", ".y3d"))
-            ]
-
         unreadable = []
-        for path in pack_paths:
-            try:
-                raw_data = ypk.read_required(path)
-                fields = decode_data_file(raw_data)
-            except Exception as exc:
-                unreadable.append((str(path), repr(exc)[:80]))
-                continue
-
-            if not fields:
-                continue
-
-            pack_id = as_int(fields.get("pack_id") or fields.get("id"))
-            cards = u16_list(fields, "pack") or u16_list(fields, "cards")
-
+        for path, fields in ypk.records("data/pack/", (".y3a",)):
+            pack_id = as_int(fields.get("pack_id"))
+            cards = u16_list(fields, "pack")
             if pack_id <= 0 or not cards:
                 continue
-
-            if any(p.id == pack_id for p in data.packs):
+            if any(existing.id == pack_id for existing in data.packs):
                 continue
-
             data.packs.append(
                 ShopPack(
                     id=pack_id,
                     tiers=split_tiers(cards),
-                    released=fields.get("created", ITEM_DATE),
-                    modified=fields.get("modified", ITEM_DATE),
-                    pack_type=as_int(fields.get("pack_type"), 1),
-                    image=fields.get("pack_image", "noImage"),
+                    released=_text_field(fields.get("created"), ITEM_DATE),
+                    modified=_text_field(fields.get("modified"), ITEM_DATE),
+                    pack_type=as_int(fields.get("pack_type")),
+                    image=_text_field(fields.get("pack_image")),
                     name_id=as_int(fields.get("name_id")),
                     description_id=as_int(fields.get("discription_id")),
                 )
             )
 
-        if unreadable:
-            log.warning(
-                "[GameData] %d pack/deck files could not be decoded; first: %s",
-                len(unreadable),
-                unreadable[:3],
-            )
+        data.packs.sort(key=lambda pack: pack.id)
         log.info(
-            "[GameData] Pack files by id range: %s | files named 10000: %s",
-            sorted({int(p.id) // 1000 * 1000 for p in data.packs}),
-            [str(e) for e in ypk.entries if "10000" in str(e)][:4],
+            "[GameData] Pack files by type: %s",
+            dict(Counter(pack.pack_type for pack in data.packs)),
         )
         log.info(
-            "[GameData] pack_type histogram: %s",
-            dict(Counter(p.pack_type for p in data.packs)),
-        )
-        log.info(
-            "[GameData] Successfully loaded %d total booster packs from data and package folders",
+            "[GameData] Loaded %d pack records from data/pack/*.y3a",
             len(data.packs),
         )
 
         data.decks.sort(key=lambda d: d.deck_id)
         data.texts = parse_text_table(ypk.read_required("data/text/txttbl_E.bin"))
+        try:
+            data.countries = [
+                code
+                for _, code in sorted(
+                    parse_text_table(
+                        ypk.read_required("data/text/countrytbl.bin")
+                    ).items()
+                )
+                if code
+            ]
+        except Exception as exc:
+            log.warning("The game's flag table could not be read: %s", exc)
         data.starter_deck = data.find_starter_deck(STARTER_REGULATION)
 
         for npc_id, duelist in OFFICIAL_DECKS:
@@ -4942,7 +5206,7 @@ def next_ygo3_id(which="join"):
     return YGO3_JOIN_COUNTER
 
 
-# Loads the game data and builds the shop catalogues (protectors, sleeves, disks, avatar items).
+# Loads the game data and builds the original game's shop catalogues from its pack and pbin records.
 def init_game_data():
     global GAME
 
@@ -4969,146 +5233,47 @@ def init_game_data():
 
     catalogue_ypk = Ypk(Path(GAME_DIR) / "package" / "data002.ypk")
 
-    protector_ids = sorted(
-        {
-            int(filename.rsplit("/", 1)[-1][1:-4])
-            for filename in map(str, catalogue_ypk.entries)
-            if filename.lower().startswith("data/protector/p")
-            and filename.lower().endswith(".png")
-            and filename.rsplit("/", 1)[-1][1:-4].isdigit()
-            and int(filename.rsplit("/", 1)[-1][1:-4]) > 0
-        }
-    )
-
-    sleeve_ids = sorted(
-        {
-            int(filename.rsplit("/", 1)[-1][1:-4])
-            for filename in map(str, catalogue_ypk.entries)
-            if filename.lower().startswith("data/protector/s")
-            and filename.lower().endswith(".png")
-            and filename.rsplit("/", 1)[-1][1:-4].isdigit()
-            and int(filename.rsplit("/", 1)[-1][1:-4]) > 0
-        }
-    )
-
-    duel_disk_ids = sorted(
-        {
-            int(filename.rsplit("/", 1)[-1][2:-4])
-            for filename in map(str, catalogue_ypk.entries)
-            if "dd" in filename.lower()
-            and filename.lower().endswith(".png")
-            and filename.rsplit("/", 1)[-1].startswith("dd")
-            and filename.rsplit("/", 1)[-1][2:-4].isdigit()
-            and int(filename.rsplit("/", 1)[-1][2:-4]) > 0
-        }
-    )
-
-    GAME.protector_items = [
-        make_shop_item(item_id, PROTECTOR_TYPE, PROTECTOR_COST)
-        for item_id in protector_ids
-    ]
-
-    GAME.sleeve_items = [
-        make_shop_item(item_id, PROTECTOR_TYPE, PROTECTOR_COST)
-        for item_id in sleeve_ids
-    ]
-
-    if duel_disk_ids:
-        GAME.duel_disk_items = [
-            make_shop_item(item_id, PROTECTOR_TYPE, PROTECTOR_COST)
-            for item_id in duel_disk_ids
-        ]
-    else:
-        log.warning(
-            "[GameData] No real duel disk images found in archive; using fallback."
-        )
-        GAME.duel_disk_items = [
-            make_shop_item(i, PROTECTOR_TYPE, PROTECTOR_COST) for i in range(1, 61)
-        ]
-
-    # Item catalogue data/extra/yo3pbininfo.bin: u32 count, then {u16 id, u8 sub, u8 kind, u16 a, u16 b}.
-    # Kinds 1 and 2 are avatar parts (male, female; b = name text; sub 0 = parts to acquire), kind 11 are
-    # protectors. The client skips shelf ids it does not know, so the avatar shelf must use these ids.
+    # Reads the game's pbin catalogue directly. The file is a little-endian
+    # count followed by 4096 fixed 8-byte rows: id, sub, kind, a, b.
+    # Avatar shop stock: kinds 1/2, sub 0, id < 0x4FA. Protectors: kind 11, ids 2305..2512.
     GAME.pbin_disk_items = []
     pbin = []
     try:
         raw = catalogue_ypk.read_required("data/extra/yo3pbininfo.bin")
-        # The entries are little-endian (ids 0..4095, names 26000+); only the leading count is big-endian.
-        count = struct.unpack(">I", raw[:4])[0]
-        for i in range(min(count, (len(raw) - 4) // 8)):
+        if len(raw) < 4:
+            raise GameDataError("yo3pbininfo.bin is shorter than its count header")
+        count = struct.unpack_from("<I", raw, 0)[0]
+        if len(raw) != 4 + count * 8:
+            raise GameDataError(
+                f"yo3pbininfo.bin has {len(raw)} bytes; expected {4 + count * 8} for {count} rows"
+            )
+        for i in range(count):
             pid, sub, kind, a_, b_ = struct.unpack_from("<HBBHH", raw, 4 + 8 * i)
-            if kind:
-                pbin.append((pid, sub, kind, a_, b_))
+            pbin.append((pid, sub, kind, a_, b_))
     except Exception as exc:
         log.warning("[GameData] yo3pbininfo.bin not readable from data002.ypk: %s", exc)
+
+    GAME.titles = {pid: (sub, b_) for pid, sub, kind, a_, b_ in pbin if kind == 10}
 
     def pbin_item(entry, item_type, cost):
         item = make_shop_item(entry[0], item_type, cost)
         item.name_id = entry[4]
         return item
 
-    if pbin:
-        kind_info = {}
-        for pid, sub, kind, a_, b_ in pbin:
-            kind_info.setdefault(kind, []).append((pid, sub, a_, b_))
-        dd_set = set(duel_disk_ids)
-        env_kinds = {
-            int(x)
-            for x in os.getenv("YGO3_DUEL_DISK_KINDS", "").split(",")
-            if x.strip().isdigit()
-        }
-        disk_kinds = set(env_kinds)
-        for kind, rows in sorted(kind_info.items()):
-            hit_id = sum(1 for r in rows if r[0] in dd_set)
-            hit_a = sum(1 for r in rows if r[2] in dd_set)
-            log.info(
-                "[GameData] pbin kind %s: %d entries, ids %d-%d, subs %s, dd-image match by id %d / by a %d, sample %s",
-                kind,
-                len(rows),
-                min(r[0] for r in rows),
-                max(r[0] for r in rows),
-                dict(Counter(r[1] for r in rows)),
-                hit_id,
-                hit_a,
-                rows[:3],
-            )
-            # A kind whose ids line up with the dd*.png images is the duel disk catalogue.
-            if (
-                not env_kinds
-                and kind not in (1, 2, 11)
-                and dd_set
-                and max(hit_id, hit_a) >= max(3, len(rows) // 2)
-            ):
-                disk_kinds.add(kind)
-        log.info(
-            "[GameData] Duel disk pbin kinds: %s", sorted(disk_kinds) or "none found"
-        )
-        GAME.pbin_disk_items = [
-            pbin_item(e, AVATAR_ITEM_TYPE, AVATAR_ITEM_COST)
-            for e in pbin
-            if e[2] in disk_kinds and e[1] != 2
-        ]
-        if GAME.pbin_disk_items:
-            GAME.duel_disk_items = (
-                []
-            )  # the guessed dd*.png list is replaced by the real catalogue
-
-    if not getattr(GAME, "avatar_items", None):
-        avatar = [
-            pbin_item(e, AVATAR_ITEM_TYPE, AVATAR_ITEM_COST)
-            for e in pbin
-            if e[2] in (1, 2) and e[1] == 0
-        ]
-        if avatar:
-            GAME.avatar_items = avatar
-        else:
-            log.warning(
-                "[GameData] No real avatar catalogue loaded; using temporary placeholder items."
-            )
-            GAME.avatar_items = [
-                make_shop_item(i, AVATAR_ITEM_TYPE, AVATAR_ITEM_COST)
-                for i in range(1, 150)
-            ]
+    GAME.protector_items = [
+        pbin_item(entry, PROTECTOR_TYPE, PROTECTOR_COST)
+        for entry in pbin
+        if entry[2] == 11 and 2305 <= entry[0] <= 2512
+    ]
+    GAME.avatar_items = [
+        pbin_item(entry, AVATAR_ITEM_TYPE, AVATAR_ITEM_COST)
+        for entry in pbin
+        if entry[2] in (1, 2) and entry[1] == 0 and entry[0] < 0x4FA
+    ]
+    # Does not invent protector/sleeve/disk stock from image filenames; those are not
+    # shop catalogue entries. Keep these compatibility attributes empty so they cannot add stock.
+    GAME.sleeve_items = []
+    GAME.duel_disk_items = []
 
     log.info("[GameData] Protectors: %d", len(GAME.protector_items))
     log.info("[GameData] Card sleeves: %d", len(GAME.sleeve_items))
@@ -5123,6 +5288,11 @@ def init_game_data():
     )
     log.info("[GameData] Booster packs: %d", len(GAME.packs))
     log.info("[GameData] Structure decks: %d", len(GAME.structure_decks))
+
+    try:
+        load_host_banlists()
+    except Exception:
+        log.exception("[Banlist] The host's banlists could not be loaded")
 
     return GAME
 
@@ -5595,12 +5765,11 @@ class ClientSession:
         packs = [
             p
             for p in (getattr(GAME, "packs", []) or [])
-            if int(p.id) not in EXCHANGE_POOLS and int(p.id) != RENTAL_POOL
+            if int(getattr(p, "pack_type", 0)) == 1 and int(p.id) != RENTAL_POOL
         ]
 
-        # The archive contains several pack_type values across releases.
-        # Send the complete loaded catalogue so special packs are not silently
-        # dropped when their type uses a value other than 1 or 4.
+        # Only pack_type 1 records are original booster packs. Exchange pools and the rental
+        # pool are handled by their own shop requests and must not appear on this shelf.
         decks = getattr(GAME, "structure_decks", []) or []
         for d in decks:
             log.info(
@@ -5627,9 +5796,7 @@ class ClientSession:
 
     # Avatar item shelf.
     async def send_avatar_shelf(self):
-        avatar_items = (getattr(GAME, "avatar_items", []) or []) + (
-            getattr(GAME, "pbin_disk_items", []) or []
-        )
+        avatar_items = getattr(GAME, "avatar_items", []) or []
 
         log.info(
             "[Shop] Avatar items available: %d",
@@ -5657,11 +5824,7 @@ class ClientSession:
 
     # Card protector shelf.
     async def send_protector_shelf(self):
-        protector_items = (
-            (getattr(GAME, "protector_items", []) or [])
-            + (getattr(GAME, "sleeve_items", []) or [])
-            + (getattr(GAME, "duel_disk_items", []) or [])
-        )
+        protector_items = getattr(GAME, "protector_items", []) or []
 
         log.info(
             "[Shop] Protector items available: %d",
@@ -5715,7 +5878,7 @@ class ClientSession:
             await self.send_message(
                 0x219A,
                 {
-                    "regulation_id": REGULATION_ID,
+                    "regulation_id": login_regulation(),
                     "user_id": self.account.user_id,
                     "uname": self.account.username,
                     "dpoint": self.account.duel_points,
@@ -5730,7 +5893,7 @@ class ClientSession:
 
             await self.send_message(
                 0x2201,
-                {"regulation_id": REGULATION_ID},
+                {"regulation_id": login_regulation()},
                 [
                     {
                         "user_id": self.account.user_id,
@@ -6050,7 +6213,7 @@ class ClientSession:
                 {
                     "rental_cardnum": RENTAL_CARDS,
                     "rental_point": RENTAL_BP,
-                    "rental_term": RENTAL_DAYS,
+                    "rental_term": SHOP_RENTAL_DAYS,
                 },
             )
             return
@@ -6071,10 +6234,14 @@ class ClientSession:
             await self.send_message(0x177B, {"result_number": 0})
             return
 
-        # 0x19C8 empty list reply
+        # 0x19C8 Server Duel Logs: the kept logs, each with the URL the client downloads it from
         if request_id == 0x19C8:
-
-            await self.send_message(0x19C9, items=[])
+            items = (
+                []
+                if fields.get("event_id") is not None
+                else dlog_rows(fields, _connection_host(self))
+            )
+            await self.send_message(0x19C9, items=items)
             return
 
         log.info(
@@ -6096,9 +6263,10 @@ class ClientSession:
             await self.send_message(
                 0x17FD,
                 {
-                    "duel_playing": 0,
-                    "duel_ready": 0,
-                    "duel_auto": 0,
+                    "duel_playing": 2
+                    * sum(1 for m in PVP_MATCHES.values() if m["native"]),
+                    "duel_ready": len(HOSTS),
+                    "duel_auto": len(AUTO_WAITING),
                 },
             )
             return
@@ -6129,6 +6297,17 @@ class ClientSession:
 
         # 0x17AC host/NPC duel setup: hands out a duel id
         if request_id == 0x17AC:
+            rule = record_fields(message["items"][0]) if message.get("items") else {}
+            if (
+                "status" in rule and "cpu_id" not in rule
+            ):  # Create Duel: the host waits for a challenger
+                if self.player() is None:
+                    await self.send_message(0x17AE, {"error_code": 1})
+                    return
+                await self.send_message(
+                    0x17AD, {"duel_id": host_register(self.selected_player, rule)}
+                )
+                return
             if (
                 self.npc_event_id != EVENT_ID
                 or self.npc_join_id is None
@@ -6152,84 +6331,72 @@ class ClientSession:
                 0x17AD,
                 {
                     "duel_id": self.npc_duel_id,
-                    "regulation_id": REGULATION_ID,
+                    "regulation_id": login_regulation(),
                     "country": EVENT_COUNTRY,
                 },
             )
             return
 
-        # 0x1798 auto-match request (placeholder pairing)
+        # 0x1798 Auto Duel: answer 0x1799 at once, pair with a waiting player (the match push is 0x1978)
         if request_id == 0x1798:
-            if FRONT_MATCHMAKER:
-                deck_payload = fields.get("deck", b"")
-
-                if not deck_payload and GAME.starter_deck:
-                    deck_payload = preset_payload(GAME.starter_deck)
-
-                opponent_id = 999 if self.selected_player != 999 else 998
-
-                duel_id = FRONT_MATCHMAKER.duel_manager.create_duel(
-                    player1_id=self.selected_player,
-                    player2_id=opponent_id,
-                    deck1=deck_payload,
-                    deck2=deck_payload,
-                )
-
-                if duel_id:
-                    conn_packet = FRONT_MATCHMAKER.build_connection_packet(duel_id)
-                    await self.send_raw(conn_packet)
+            player = self.player()
+            manager = (
+                FRONT_MATCHMAKER.duel_manager if FRONT_MATCHMAKER else DUEL_MANAGER
+            )
+            if (
+                player is None
+                or manager is None
+                or manager.find_duel_for_player(self.selected_player)
+            ):
+                await self.send_message(0x179A, {"error_code": 0})
+                return
+            match = auto_wait(
+                self.selected_player,
+                as_int(fields.get("match_type"), SINGLE_MODE) or SINGLE_MODE,
+            )
+            await self.send_message(0x1799)
+            if match is not None:
+                match_push(match, match["players"][0])
+                asyncio.create_task(_delayed_match_push(match, match["players"][1]))
             return
 
-        # 0x17B6 challenge a hosted duel (placeholder)
+        # 0x17A2 the wait cancelled
+        if request_id == 0x17A2:
+            auto_cancel(self.selected_player)
+            await self.send_message(0x17A3)
+            return
+
+        # 0x17B6 a challenger's offer for a hosted duel; 0x17C0 its withdrawal; 0x17CA the host's answer
         if request_id == 0x17B6:
-            if FRONT_MATCHMAKER:
-                FRONT_MATCHMAKER.handle_host_challenge(
-                    self.selected_player,
-                    fields,
-                )
-
-                await self.send_message(
-                    0x17B7,
-                    {"result": 1},
-                )
+            reply_id, reply_fields = host_challenge(self, fields)
+            await self.send_message(reply_id, reply_fields)
+            return
+        if request_id == 0x17C0:
+            duel_id = as_int(fields.get("duel_id"))
+            host = HOSTS.get(duel_id)
+            if host is not None and host["offer"] == self.selected_player:
+                host_withdraw(duel_id)
+            await self.send_message(0x17C1)
+            return
+        if request_id == 0x17CA:
+            host_answer(self, fields)
+            await self.send_message(0x17CB)
             return
 
-        # 0x17CA host's answer to a challenge
-        if request_id == 0x17CA:
-            if FRONT_MATCHMAKER:
-                host_id = fields.get("host_id", 0)
-                accept = fields.get("accept", True)
-                deck_payload = fields.get("deck", b"")
-
-                duel_id = FRONT_MATCHMAKER.handle_accept_reject_challenge(
-                    self.selected_player,
-                    host_id,
-                    accept,
-                    deck_payload,
-                )
-
-                if duel_id:
-                    conn_packet = FRONT_MATCHMAKER.build_connection_packet(duel_id)
-
-                    await self.send_raw(conn_packet)
-
-                    push_fields, push_items = duel_announce_payload(
-                        FRONT_ADDRESS,
-                        DUEL_PORT,
-                        zlib.crc32(duel_id.encode("ascii")) & 0x7FFFFFFF,
-                        "Opponent",
-                    )
-
-                    STATE.online_push(
-                        host_id,
-                        0x1839,
-                        push_fields,
-                        push_items,
-                    )
+        # 0x17F2 Create Duel's Cancel
+        if request_id == 0x17F2:
+            duel_id = as_int(fields.get("duel_id"))
+            if duel_id in HOSTS and HOSTS[duel_id]["player_id"] == self.selected_player:
+                del HOSTS[duel_id]
+            await self.send_message(0x17F3)
             return
 
         # 0x17D4 duel deck confirmed: announce the duel server
         if request_id == 0x17D4:
+            match = PVP_MATCHES.get(fields.get("duel_id"))
+            if match is not None and self.selected_player in match["players"]:
+                self.npc_duel_id = match["duel_id"]
+                self.npc_native_duel_id = await pvp_wait_native(match, self)
             if (
                 self.npc_join_id is None
                 or fields.get("join_id") != self.npc_join_id
@@ -6322,7 +6489,7 @@ class ClientSession:
                     packet[:128].hex(" "),
                 )
 
-                message, consumed = decode_message(packet)
+                message, _ = decode_message(packet)
 
                 fields = message.get("fields", {})
                 request_id = fields.get("request")
@@ -6405,7 +6572,11 @@ class ClientSession:
             await self.send_message(0x2263)
             return
         name = name.strip()
-        if not 1 <= len(name) <= 16 or len(self.account.players) >= MAX_PLAYERS:
+        if (
+            not 1 <= len(name) <= 16
+            or len(self.account.players) >= MAX_PLAYERS
+            or name.lower() == SERVER_NAME.lower()
+        ):
             await self.send_message(0x2263)
             return
         if any(
@@ -6449,6 +6620,8 @@ class ClientSession:
             player_left(self.selected_player)
         self.selected_player = player_id
         STATE.online[player_id] = self
+        if player.get("flag"):
+            self.country = player["flag"]
         await self.send_message(0x2266)
         notify_friend_presence(player_id)
 
@@ -6520,6 +6693,9 @@ class ClientSession:
 
     # A player as a search result row (record, duel and event status, team).
     def search_entry(self, player_id):
+        return duel_fields(player_id, self._search_entry_base(player_id))
+
+    def _search_entry_base(self, player_id):
         player = STATE.player(player_id)
         session = STATE.online.get(player_id)
         team_id, team = team_of(player_id)
@@ -6576,7 +6752,7 @@ class ClientSession:
             )
             return
 
-        if flag & (0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000):
+        if flag & (0x2000 | 0x4000 | 0x8000):
             await self.send_message(0x2CF7, {"result_number": 0}, [])
             return
 
@@ -6594,6 +6770,8 @@ class ClientSession:
         for player_id in sorted(STATE.online):
             player = STATE.player(player_id)
             if player is None or player_id == me:
+                continue
+            if flag & 0x1E00 and not duel_status_fits(player_id, flag):
                 continue
             if flag & 0x2 and name and name not in player["pname"].lower():
                 continue
@@ -6634,23 +6812,93 @@ class ClientSession:
 
     # 0x1F4E: the player's decks.
     async def deck_list(self):
+        """Send the fixed ten-deck catalogue in the required pre-duel order."""
         player = self.player()
         if player is None:
             return
-        decks, names = [], set()
 
-        def add(deck):
-            if len(decks) < MAX_DECKS and deck.deck_name not in names:
-                names.add(deck.deck_name)
-                decks.append(deck)
+        # The client uses the holder's deck_id as an identity, so preserve the
+        # real preset IDs where possible and remap any collision for the wire.
+        ordered_decks = []
+        if len(GAME.official_decks) != 9:
+            log.warning(
+                "[Deck] Expected 9 official pre-duel decks, loaded %d",
+                len(GAME.official_decks),
+            )
+
+        # OFFICIAL_DECKS is loaded in the requested Jaden/Yugi/Yusei order.
+        official_by_name = {
+            name.casefold(): preset for name, preset in GAME.official_decks
+        }
+
+        def find_official(prefix, title):
+            expected = f"{prefix} - {title}".casefold()
+            preset = official_by_name.get(expected)
+            if preset is None:
+                # Match by duelist and title fragments in case the game text
+                # contains minor punctuation/spacing differences.
+                preset = next(
+                    (
+                        deck
+                        for name, deck in GAME.official_decks
+                        if name.casefold().startswith(prefix.casefold() + " - ")
+                        and title.casefold() in name.casefold()
+                    ),
+                    None,
+                )
+            if preset is None:
+                log.error(
+                    "[Deck] Required pre-duel deck is missing: %s - %s",
+                    prefix,
+                    title,
+                )
+                return
+            ordered_decks.append(
+                preset_as_deck(preset, preset.deck_id, f"{prefix} - {title}")
+            )
+
+        find_official("Jaden", "Elemental Heroes on parade!")
+        find_official("Jaden", "New Powers")
+        find_official("Jaden", "Solidarity of the Elemental Heroes")
 
         if GAME.starter_deck is not None:
-            add(preset_as_deck(GAME.starter_deck, STARTER_DECK_ID, STARTER_DECK_NAME))
-        for saved in player.get("decks", []):
-            add(saved)
-        for name, preset in GAME.official_decks:
-            add(preset_as_deck(preset, preset.deck_id, name))
-        await self.send_message(0x22C8, items=[deck.record() for deck in decks])
+            ordered_decks.append(
+                preset_as_deck(GAME.starter_deck, STARTER_DECK_ID, STARTER_DECK_NAME)
+            )
+        else:
+            log.error("[Deck] Required pre-duel deck is missing: %s", STARTER_DECK_NAME)
+
+        find_official("Yugi", "Attack of the Ancients")
+        find_official("Yugi", "Miracle Magic")
+        find_official("Yugi", "Slifer the Lightning")
+        find_official("Yusei", "Evolving Bonds")
+        find_official("Yusei", "Power of Bonds")
+        find_official("Yusei", "Regained Bonds")
+
+        used_ids = set()
+        wire_items = []
+        remapped = []
+        for index, deck in enumerate(ordered_decks):
+            wire_id = int(deck.deck_id)
+            if wire_id in used_ids:
+                wire_id = 0x60000000 + index
+                while wire_id in used_ids:
+                    wire_id += 1
+                remapped.append((deck.deck_name, int(deck.deck_id), wire_id))
+            used_ids.add(wire_id)
+            record = deck.record()
+            record.fields["deck_id"] = wire_id
+            wire_items.append(record)
+
+        log.info(
+            "[Deck] Pre-duel catalogue for player %s: %d/%d required decks",
+            self.selected_player,
+            len(wire_items),
+            10,
+        )
+        if remapped:
+            log.info("[Deck] Remapped duplicate holder IDs: %r", remapped)
+        await self.send_message(0x22C8, items=wire_items)
 
     # 0x1F4F: saves a deck; with the NPC duel's id in the request it also builds that duel (the
     # player's deck against the NPC's preset).
@@ -6674,7 +6922,14 @@ class ClientSession:
 
         fields = message.get("fields", {})
 
-        if self.npc_duel_id is not None and fields.get("duel_id") == self.npc_duel_id:
+        match = (
+            PVP_MATCHES.get(fields.get("duel_id")) if fields.get("duel_id") else None
+        )
+        if match is not None and self.selected_player in match["players"]:
+            if not pvp_store_deck(match, self.selected_player, deck):
+                await self.send_message(0x22CB)
+                return
+        elif self.npc_duel_id is not None and fields.get("duel_id") == self.npc_duel_id:
             if self.npc_id is None or FRONT_MATCHMAKER is None:
                 log.error(
                     "[NPC] Cannot create duel: npc_id=%s, matchmaking=%s",
@@ -6711,7 +6966,7 @@ class ClientSession:
                 }
 
                 npc_payload = preset_payload(npc_preset)
-                npc_virtual_id = 0x70000000 + self.npc_id
+                npc_virtual_id = NPC_VIRTUAL_BASE + self.npc_id
 
                 try:
                     log.info(
@@ -6760,6 +7015,28 @@ class ClientSession:
             return
 
         await self.send_message(0x22CA)
+
+        # A deck that can't duel: say why in the chat (once per deck as it is).
+        try:
+            if GAME.loaded:
+                view = DeckView(
+                    deck.deck_name,
+                    rows_of(deck.main),
+                    rows_of(deck.extra),
+                    rows_of(deck.side),
+                    "saved",
+                )
+                lines = deck_problem_lines(player, view)
+                seen = self.__dict__.setdefault("_deck_told", set())
+                key = (deck.deck_name, deck.main, deck.extra, deck.side)
+                if lines and key not in seen:
+                    seen.add(key)
+                    for line in lines:
+                        await self.send_message(
+                            0x2455, items=[chat_note(line, SERVER_NAME)]
+                        )
+        except Exception:
+            log.exception("[Deck] Could not explain the deck's problems")
 
     # 0x1F50: deletes a deck.
     async def deck_delete(self, fields):
@@ -7000,18 +7277,31 @@ class ClientSession:
         if sender is None:
             return
 
+        data = dict(message.get("fields", {}))
+        for item in message.get("items", []):
+            data.update(record_fields(item))
+
+        text = clip_text(data.get("chat_str", ""), 512)
+
+        # A command to the server (/p Server COMMAND or !COMMAND) is answered to the sender alone, even when muted.
+        command = parse_chat_command(text, data.get("to_name"))
+        if command is not None:
+            try:
+                lines = run_chat_command(self, sender, *command)
+            except Exception:
+                log.exception("[Chat] The command %r failed", command)
+                lines = ["That command failed; the host can see why in the server log."]
+            await self.send_message(0x2456)
+            for line in lines:
+                await self.send_message(0x2455, items=[chat_note(line, SERVER_NAME)])
+            return
+
         # A muted player's lines go nowhere; they are told why in their own chat window.
         mute = mute_of(self.selected_player)
         if mute is not None:
             await self.send_message(0x2456)
             await self.send_message(0x2455, items=[chat_note(mute_notice(mute))])
             return
-
-        data = dict(message.get("fields", {}))
-        for item in message.get("items", []):
-            data.update(record_fields(item))
-
-        text = clip_text(data.get("chat_str", ""), 512)
         chat_type = as_int(data.get("chat_type"), 1)
 
         if not text:
@@ -7070,13 +7360,22 @@ class ClientSession:
             return
         player = self.player() or {}
         avatar = player.get("avatar1", b"\x00" * 82)
+        opponent_name, opponent_avatar = "NPC", b"\x00" * len(avatar)
+        match = PVP_MATCHES.get(self.npc_duel_id)
+        if match is not None:  # a player's duel: show the opponent
+            rival = STATE.player(
+                next((p for p in match["players"] if p != self.selected_player), 0)
+            )
+            if rival is not None:
+                opponent_name = rival["pname"]
+                opponent_avatar = rival.get("avatar1", opponent_avatar)
         fields, items = duel_announce_payload(
             FRONT_ADDRESS,
             DUEL_PORT,
             self.npc_duel_id,
-            "NPC",
+            opponent_name,
             avatar_1=avatar,
-            avatar_2=b"\x00" * len(avatar),
+            avatar_2=opponent_avatar,
         )
         if DUEL_ANNOUNCE in ("both", "1839"):
             await self.send_message(0x1839, fields, items)
@@ -7921,7 +8220,13 @@ class ClientSession:
             None,
         )
         pack = next(
-            (p for p in (getattr(GAME, "packs", []) or []) if int(p.id) == sale_id),
+            (
+                p
+                for p in (getattr(GAME, "packs", []) or [])
+                if int(p.id) == sale_id
+                and int(getattr(p, "pack_type", 0)) == 1
+                and int(p.id) != RENTAL_POOL
+            ),
             None,
         )
         catalogue_item = None
@@ -7931,10 +8236,7 @@ class ClientSession:
                     i
                     for i in (
                         getattr(GAME, "avatar_items", [])
-                        + getattr(GAME, "pbin_disk_items", [])
                         + getattr(GAME, "protector_items", [])
-                        + getattr(GAME, "sleeve_items", [])
-                        + getattr(GAME, "duel_disk_items", [])
                     )
                     if ITEM_SALE + int(i.item_id) == sale_id
                 ),
@@ -8050,7 +8352,7 @@ class ClientSession:
             (
                 int(p.id)
                 for p in (getattr(GAME, "packs", []) or [])
-                if int(p.id) not in EXCHANGE_POOLS and card in pool_rows(p)
+                if int(getattr(p, "pack_type", 0)) == 1 and card in pool_rows(p)
             ),
             int(pool.id),
         )
@@ -8098,7 +8400,7 @@ class ClientSession:
         ) in STATE.rentals:  # "current borrowed cards will be returned automatically"
             if old["from_id"] == 0 and old["to_id"] == me and rental_active(old):
                 old["confirm_from"] = old["confirm_to"] = 1
-        end_ts = now + RENTAL_DAYS * 86400
+        end_ts = now + SHOP_RENTAL_DAYS * 86400
         STATE.rentals.append(
             {
                 "rental_id": STATE.next_rental_id,
@@ -8126,7 +8428,7 @@ class ClientSession:
             me,
             len(cards),
             RENTAL_BP,
-            RENTAL_DAYS,
+            SHOP_RENTAL_DAYS,
         )
         await self.send_message(0x2D77, {"dpoint": self.account.duel_points})
         push_rentals(me)  # the rental record list shows the new rental at once
@@ -8143,6 +8445,14 @@ class ClientSession:
 
         await self.send_message(0x2777, dict(present), [dict(present)])
 
+
+# Small pacing gap between consecutive engine-action packets. Set to 0 to disable.
+try:
+    DUEL_ACTION_DELAY_SECONDS = max(
+        0.0, min(1.0, float(os.getenv("YGO3_ACTION_DELAY_MS", "60")) / 1000.0)
+    )
+except (TypeError, ValueError):
+    DUEL_ACTION_DELAY_SECONDS = 0.060
 
 YGO3_SERVER_DUEL = 0x200D
 YGO3_CLIENT_DUEL = 0x200C
@@ -8161,8 +8471,6 @@ YGO3_SECOND = 2
 # One connection on the duel port: runs the duel for its player (NPC duels only), translating
 # engine messages for the client.
 # NPC chat is generated from the LLM's duel decision below. No hard-coded NPC dialogue.
-NPC_FIRST_ID = 120
-NPC_NAME_TEXT = 0x5208
 BANTER_GAP = 1.5  # minimum spacing between LLM announcements, in seconds
 
 
@@ -8620,9 +8928,11 @@ ANNOUNCE_ENABLED = os.getenv("YGO3_NPC_ANNOUNCE", "1") not in ("0", "false", "no
 # leaving, a Fusion Summon the full-screen vortex with its materials, a Synchro Summon the Tuner's rings, plus
 # the avatars' summon, draw, activation and turn-end lines. YGO3_SUMMON_ANIMATIONS=0 turns all of it off.
 SUMMON_ANIMATIONS = os.getenv("YGO3_SUMMON_ANIMATIONS", "1") not in ("0", "false", "no")
+REASON_DESTROY = 0x1
 REASON_RELEASE = 0x2
 REASON_MATERIAL = 0x8
 REASON_SUMMON = 0x10
+REASON_BATTLE = 0x20
 REASON_SPSUMMON = 0x800
 REASON_FUSION = 0x40000
 REASON_SYNCHRO = 0x80000
@@ -8808,13 +9118,12 @@ class DuelSession:
         self.player_id = None
         self.duel_id = None
         self.closed = False
-        self.heartbeats = 0
         self.send_lock = asyncio.Lock()
+        # Serialize engine actions and pace them so the client can process each update.
+        self.engine_command_lock = asyncio.Lock()
 
         self.turn_timeout = turn_timeout
-        self.turn_start_time = time.monotonic()
         self.game_start_time = None
-        self.timer_task = None
 
         self.Roshambo_complete = False
         self.turn_order_complete = False
@@ -8832,10 +9141,13 @@ class DuelSession:
         self._lp = {0: 8000, 1: 8000}
         self._lm_cards = {}
         self._chain_links = []
+        # Client-side card relations (Equip/Target and temporary chain targets).
+        self._duel_relations = []
+        self._chain_target_relations = []
+        self._counter_counts = {}
         self._Roshambo_task = None
         self.turn_order = None
         self.pending_list_indices = []
-        self.pending_list_prompt = None
         self._list_args = (
             None  # the last card list's arguments, to ask a forced choice again
         )
@@ -8847,6 +9159,12 @@ class DuelSession:
         self._recent_commands = (
             []
         )  # the last engine commands sent, for the log when the client drops
+        self._dlog = []  # the duel's commands for its replay (see dlog_finish)
+        self._dlog_gate = False  # True while events and the opening are sent, not the questions put to the player
+        self._dlog_first = (
+            None  # 0 when this client went first: its commands are the replay's
+        )
+        self._dlog_meta = None
         self._reserved_token = (
             None  # (code, uid, row) of a token the client was shown before it arrives
         )
@@ -8876,26 +9194,43 @@ class DuelSession:
         )
 
     # Sends a client engine command (id + up to four parameters).
-    async def send_engine_command(self, command_id, params=None):
-        params = list(params or [])
-        if len(params) > 4:
-            raise ValueError("YGO3 engine command takes at most four parameters")
-        params += [0] * (4 - len(params))
-        fields = {
-            "duelRequestName": YGO3_ENGINE_COMMAND,
-            "id": int(command_id),
-            "param1": int(params[0]),
-            "param2": int(params[1]),
-            "param3": int(params[2]),
-            "param4": int(params[3]),
-        }
-        self._recent_commands.append((int(command_id), tuple(int(p) for p in params)))
-        del self._recent_commands[:-60]
-        await self.send_message(YGO3_SERVER_DUEL, fields)
+    def _dlog_push(self, command_id, params):
+        """Keeps a command for the duel's replay (a log of what the client was told, not of what it was asked)."""
+        if len(self._dlog) < DLOG_COMMAND_CAP and command_id not in DLOG_NEVER:
+            self._dlog.append(
+                (int(command_id), *[int(p) for p in (list(params) + [0] * 4)[:4]])
+            )
 
-    # Restarts the turn clock.
-    async def reset_timer(self):
-        self.turn_start_time = time.monotonic()
+    async def send_engine_command(self, command_id, params=None, record=None):
+        """`record` is what the replay keeps instead of `params` (the real row of a card hidden from this client)."""
+        async with self.engine_command_lock:
+            params = list(params or [])
+            if len(params) > 4:
+                raise ValueError("YGO3 engine command takes at most four parameters")
+            params += [0] * (4 - len(params))
+            if int(command_id) == YGO3_Roshambo_BEGIN and self._dlog_first is not None:
+                self._dlog.clear()  # a new duel of the match starts its own log
+                self._dlog_first, self._dlog_meta = None, None
+            if self._dlog_gate or int(command_id) in DLOG_ALWAYS:
+                kept = record if record is not None else params
+                if int(command_id) == YGO3_FIRST_BEGIN:
+                    kept = [0, 0, 0, 0]  # a replay is not asked who goes first
+                self._dlog_push(command_id, kept)
+            fields = {
+                "duelRequestName": YGO3_ENGINE_COMMAND,
+                "id": int(command_id),
+                "param1": int(params[0]),
+                "param2": int(params[1]),
+                "param3": int(params[2]),
+                "param4": int(params[3]),
+            }
+            self._recent_commands.append(
+                (int(command_id), tuple(int(p) for p in params))
+            )
+            del self._recent_commands[:-60]
+            await self.send_message(YGO3_SERVER_DUEL, fields)
+            if DUEL_ACTION_DELAY_SECONDS:
+                await asyncio.sleep(DUEL_ACTION_DELAY_SECONDS)
 
     # Sends the independent turn and match clocks to the client. The match clock
     # is carried forward on every turn update instead of restarting at 10:00.
@@ -8935,14 +9270,23 @@ class DuelSession:
 
     async def send_opening_setup(self, duel, order):
         """Build the YGO3 opening board from the already-started OCG duel."""
+        self._dlog_first = 0 if order == YGO3_FIRST else 1
+        self._dlog_gate = True
+        try:
+            await self._send_opening_setup(duel, order)
+        finally:
+            self._dlog_gate = False
+
+    async def _send_opening_setup(self, duel, order):
         rows_by_team = duel["original_deck_rows"]
         decks_by_team = duel["decks"]
 
         npc_seat = duel.get("npc_seat")
-        if npc_seat not in (0, 1):
+        pvp_team = self._pvp_team(duel) if self._pvp(duel) is not None else None
+        if pvp_team is None and npc_seat not in (0, 1):
             raise RuntimeError("Cannot determine NPC seat for duel setup")
 
-        client_team = 1 - npc_seat
+        client_team = pvp_team if pvp_team is not None else 1 - npc_seat
         cpu_team = 1 - client_team
         team_to_client = {client_team: 0, cpu_team: 1}
 
@@ -9045,6 +9389,7 @@ class DuelSession:
                         self._cid(row if ygo3_player == 0 else 0),
                         table_place,
                     ],
+                    record=[uid, row, self._cid(row), table_place],
                 )
 
             for index, (row, code) in enumerate(team_cards[team]["extra"]):
@@ -9061,6 +9406,7 @@ class DuelSession:
                         self._cid(row if ygo3_player == 0 else 0),
                         table_place,
                     ],
+                    record=[uid, row, self._cid(row), table_place],
                 )
 
         self.team_to_client = dict(team_to_client)
@@ -9093,6 +9439,17 @@ class DuelSession:
         await self.send_engine_command(1, [0, 0, 0, 0])
         await self.send_engine_command(0x0F, [0, 8000, 0, 0])
         await self.send_engine_command(0x0F, [1, 8000, 0, 0])
+
+        # A replay has no setup message to give the piles their counts, so it sets them.
+        counts = [
+            len(team_cards[client_team]["main"]), len(team_cards[client_team]["extra"]),
+            len(team_cards[cpu_team]["main"]), len(team_cards[cpu_team]["extra"]),
+        ]  # fmt: skip
+        self._dlog_meta = {"counts": counts}
+        for player, zone, count in (
+            (0, 0x0D, counts[0]), (1, 0x0D, counts[2]), (0, 0x0C, counts[1]), (1, 0x0C, counts[3]),
+        ):  # fmt: skip
+            self._dlog_push(DLOG_PILE_COUNT, [player, zone, count, 0])
 
         for player, zone in (
             (0, 0x0D),
@@ -9144,6 +9501,7 @@ class DuelSession:
                         self._cid(row if player == 0 else 0),
                         hand_place,
                     ],
+                    record=[uid, row, self._cid(row), hand_place],
                 )
 
                 from_place = player | (0x0D << 1)
@@ -9199,6 +9557,8 @@ class DuelSession:
             raise RuntimeError("Duel disappeared before opening setup")
 
         duel_id, duel = found
+        if self._pvp(duel) is not None:  # two players: the winner chooses for both
+            return await self._pvp_turn_order(duel_id, duel, order)
 
         self.turn_order = order
         self.turn_order_complete = True
@@ -9289,6 +9649,9 @@ class DuelSession:
         if player_hand not in (0, 1, 2):
             return
         self._cancel_Roshambo_timeout()
+        duel = self._pvp()
+        if duel is not None:  # two players: wait for the other's hand
+            return await self._pvp_roshambo(duel, player_hand)
         self.player_hand = player_hand
         self.cpu_hand = secrets.randbelow(3)
         result = (
@@ -9297,8 +9660,6 @@ class DuelSession:
             else (1 if self.cpu_hand == (player_hand + 1) % 3 else 2)
         )
         self.Roshambo_result = result
-
-        response_payload = resp_rps(result)
 
         await self.send_engine_command(
             YGO3_Roshambo_RESOLVE, [result, self.cpu_hand, player_hand, 0]
@@ -9367,9 +9728,7 @@ class DuelSession:
         self.skip_draw_phase = False
         self.duel_ended = False
         self.next_token_uid = 0x4000
-        self.pending_response_kind = None
         self.pending_list_indices = []
-        self.pending_list_prompt = None
 
     # Maps an engine player (team) to the client's player number.
     def _cp(self, team):
@@ -9592,6 +9951,9 @@ class DuelSession:
             )
 
     # Re-sends a deck/grave/banished pile's order.
+    # The third value is 0, as in every other table entry this server sends for a grave or banished card (a card's
+    # arrival in the pile in _on_move, the hand's refresh). A card leaving the grave resent the rest of the pile with
+    # its Konami id there, and the client closed at the first such move (Debris Dragon bringing back Shield Wing).
     async def _pile_refresh(self, team, location, start):
         player = self._cp(team)
         zone = 0x0E if location == LOC_GRAVE else 0x0F
@@ -9603,7 +9965,7 @@ class DuelSession:
                 [
                     uid | (1 << 24),
                     row,
-                    self._cid(row),
+                    0,
                     self._table_place(player, zone, i),
                 ],
             )
@@ -9643,6 +10005,26 @@ class DuelSession:
         ):
             return "contact"
         return None
+
+    @staticmethod
+    def _move_kind(reason, from_zone, to_zone, to_position):
+        """The high half of command 0x1A's first parameter."""
+        reason = int(reason)
+        from_zone, to_zone, to_position = int(from_zone), int(to_zone), int(to_position)
+        if reason & REASON_DESTROY:
+            return 8 if reason & REASON_BATTLE else 6
+        if reason & REASON_RELEASE:
+            return 9
+        if 0 <= to_zone < 5 and reason & REASON_SPSUMMON:
+            return 3
+        face_up = bool(to_position & (POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE))
+        if from_zone == 0x0B and 0 <= to_zone < 5 and not face_up:
+            return 5
+        if from_zone == 0x0B and 0 <= to_zone < 5 and reason & REASON_SUMMON:
+            return 2
+        if from_zone == 0x0B and 5 <= to_zone <= 10:
+            return 4 if face_up else 5
+        return 0
 
     def _is_tuner(self, code):
         try:
@@ -9943,9 +10325,11 @@ class DuelSession:
                 0x1F, [s_player, s_zone | (s_index << 8), 0, 0]
             )
 
-        if s_loc in (LOC_GRAVE, LOC_REMOVED):
-            await self._pile_refresh(s_team, s_loc, s_idx)
-
+        # Keep the source pile's table entries in memory-renumbered order, but defer
+        # sending them until after the arriving card's table entry. The reference
+        # translator sends destination CARD first, shifted pile CARD entries second,
+        # and MOVE last; reversing the first two can leave the client resolving the
+        # old pile slot while the moved UID is being installed at its destination.
         d_idx = self._put(d_team, d_loc, d_seq, uid, row, d_pos)
         d_index = d_idx if d_zone in (0x0B, 0x0E, 0x0F) else 0
 
@@ -9959,10 +10343,18 @@ class DuelSession:
                 self._table_place(d_player, d_zone, d_index),
             ],
         )
+        move_kind = self._move_kind(msg.get("reason", 0), s_zone, d_zone, d_pos)
+        # The reference translator installs a face-up monster's stat record before
+        # the MOVE animation, so the client has the data when it creates the field object.
+        if d_loc == LOC_MZONE and d_pos & (POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE):
+            await self._send_monster_record(d_player, d_zone, row)
+        if s_loc in (LOC_GRAVE, LOC_REMOVED):
+            await self._pile_refresh(s_team, s_loc, s_idx)
+
         await self.send_engine_command(
             0x1A,
             [
-                uid | (row << 16),
+                uid | (move_kind << 16),
                 self._place_word(s_player, s_zone, s_index, s_position),
                 self._place_word(d_player, d_zone, d_index, d_pos),
                 0,
@@ -9971,9 +10363,6 @@ class DuelSession:
 
         if s_loc == LOC_HAND:
             await self._hand_refresh(s_team, s_idx)
-
-        if d_loc == LOC_MZONE and d_pos & (POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE):
-            await self._send_monster_record(d_player, d_zone, row)
 
         if FIELD_BACKGROUND and (
             d_zone == FIELD_SPELL_ZONE or s_zone == FIELD_SPELL_ZONE
@@ -10044,6 +10433,49 @@ class DuelSession:
                     "[Duel] Field Spell background failed; continuing without it"
                 )
 
+    def _event_card_place(self, loc):
+        """Resolve an engine Loc to (client player, client zone, uid, row)."""
+        if not isinstance(loc, dict):
+            return None
+        team = int(loc.get("controller", 0))
+        location = int(loc.get("location", 0))
+        sequence = int(loc.get("sequence", 0))
+        if location not in (LOC_MZONE, LOC_SZONE):
+            return None
+        found = self._lookup(
+            team, location, sequence, int(loc.get("code", loc.get("cid", 0)) or 0)
+        )
+        if not found:
+            return None
+        uid, row = int(found[0]), int(found[1])
+        return self._cp(team), self._zone(location, sequence), uid, row
+
+    async def _set_duel_relation(self, relation, add=True):
+        """Send a client card-relation marker, avoiding duplicate add/remove commands."""
+        relation = tuple(int(x) for x in relation)
+        if add:
+            if relation in self._duel_relations:
+                return
+            self._duel_relations.append(relation)
+        else:
+            if relation not in self._duel_relations:
+                return
+            self._duel_relations.remove(relation)
+        await self.send_engine_command(
+            0x3F9, [relation[0], relation[1], relation[2], 1 if add else 0]
+        )
+        await self.send_engine_command(0x26, [0, 0, 0, 0])
+
+    async def _translate_card_link(self, msg, kind):
+        source = self._event_card_place(msg.get("card", {}))
+        target = self._event_card_place(msg.get("target", {}))
+        if not source or not target:
+            log.debug("[Duel] Skipping unresolved card link %s: %r", kind, msg)
+            return
+        marker = 2 if kind == "equip" else 8
+        relation = (source[0] | (source[1] << 8), target[0] | (target[1] << 8), marker)
+        await self._set_duel_relation(relation, add=(kind != "cancel"))
+
     # Translates one engine event to client commands (summons, attacks, damage, chains...).
     async def _translate_event(self, msg):
         t = msg.get("type")
@@ -10057,7 +10489,7 @@ class DuelSession:
             self.turn_team = team
             self.phase_index = None
             if isinstance(self._banter, dict):
-                # Older/partially initialized banter state must never crash a duel.
+                # Older/partially initialised banter state must never crash a duel.
                 # setdefault also repairs state created before these fields existed.
                 b = self._banter
                 b.setdefault("started", False)
@@ -10070,7 +10502,6 @@ class DuelSession:
                     b["turn_reactions"] = 0
                     if self.turn_count > 0:
                         self._say("turn", delay=2.0)
-            await self.reset_timer()
             await self.send_duel_timer(self._cp(team))
 
             if self.turn_count > 0:
@@ -10149,10 +10580,29 @@ class DuelSession:
         elif t == MSG["MOVE"]:
             await self._on_move(msg)
         elif t in (MSG["SUMMONING"], MSG["SPSUMMONING"]):
-            team, seq = int(msg.get("controller", 0)), int(msg.get("sequence", 0))
-            found = self._lookup(team, LOC_MZONE, seq, msg.get("code", 0))
+            team = int(msg.get("controller", 0))
+            location = int(msg.get("location", LOC_MZONE))
+            seq = int(msg.get("sequence", 0))
+            code = int(msg.get("code", msg.get("cid", 0)) or 0)
+            # Match the reference translator: resolve the card from the exact engine
+            # place reported by MSG_SUMMONING / MSG_SPSUMMONING, rather than
+            # assuming that every summon event is in the main monster zone.
+            found = self._lookup(team, location, seq, code)
+            if found is not None and code:
+                mirrored_code = int(self.uid_to_code.get(found[0], 0) or 0)
+                if mirrored_code and mirrored_code != code:
+                    log.warning(
+                        "[Duel] Summon target mismatch at team=%s location=%s sequence=%s: event code=%s mirror code=%s uid=%s; skipping summon animation",
+                        team,
+                        location,
+                        seq,
+                        code,
+                        mirrored_code,
+                        found[0],
+                    )
+                    found = None
             summoning, self._summoning = self._summoning, None
-            if found:
+            if found and location in (LOC_MZONE, LOC_SZONE):
                 player = self._cp(team)
                 if SUMMON_ANIMATIONS:
                     # The summon line first: 0 a Normal Summon, 1 a Tribute Summon, 5 a Special Summon; not
@@ -10176,7 +10626,7 @@ class DuelSession:
                 # the effect plays at that zone (0x514E5A).
                 place = self._place_word(
                     player,
-                    self._zone(LOC_MZONE, seq),
+                    self._zone(location, seq),
                     0,
                     int(msg.get("position", POS_FACEUP_ATTACK)) or POS_FACEUP_ATTACK,
                 )
@@ -10403,6 +10853,404 @@ class DuelSession:
                 0x33,
                 [link_player, zone, int(msg.get("chain_size", 1)), 0],
             )
+        elif t == MSG["CONFIRM_CARDS"]:
+            viewer = self._cp(msg.get("player", 0))
+            for loc in msg.get("cards", []):
+                if not isinstance(loc, dict):
+                    continue
+                team = int(loc.get("controller", 0))
+                location = int(loc.get("location", 0))
+                sequence = int(loc.get("sequence", 0))
+                code = int(loc.get("code", loc.get("cid", 0)) or 0)
+                found = self._lookup(team, location, sequence, code)
+                if not found:
+                    continue
+                uid = int(found[0])
+                owner = self._cp(team)
+                # Match the reference's viewer rule: never reveal the CPU's own
+                # private hand to the client when the CPU was the message's viewer.
+                if viewer != 0 and owner != 0:
+                    continue
+                if location == LOC_HAND:
+                    await self._reveal(uid)
+                    await self.send_engine_command(0x13, [owner, sequence, 0, 0])
+                elif location in (LOC_MZONE, LOC_SZONE) and owner == 1 and viewer == 0:
+                    await self._reveal(uid)
+        elif t == MSG["CONFIRM_DECKTOP"]:
+            # Reveal only the named top cards; keep the hidden deck mirror intact.
+            for loc in msg.get("cards", []):
+                team = int(loc.get("controller", msg.get("player", 0)))
+                code = int(loc.get("code", loc.get("cid", 0)) or 0)
+                found = self._lookup(team, LOC_DECK, int(loc.get("sequence", 0)), code)
+                if found:
+                    await self._reveal(found[0])
+        elif t == MSG["DECK_TOP"]:
+            team = int(msg.get("player", 0))
+            code = int(msg.get("code", msg.get("cid", 0)) or 0)
+            found = self._lookup(team, LOC_DECK, int(msg.get("count", 0)), code)
+            if found:
+                uid, row = found[0], found[1]
+                player = self._cp(team)
+                await self.send_engine_command(
+                    1000, [uid | (1 << 24), row, 0, self._table_place(player, 0x0D, 0)]
+                )
+                await self.send_engine_command(1023, [player, 0x0D, 0, 0])
+        elif t == MSG["REVERSE_DECK"]:
+            # Deck orientation is a state change in the client; the following DECK_TOP
+            # events supply the visible top-card table entries.
+            self._decks_reversed = not getattr(self, "_decks_reversed", False)
+        elif t == MSG["SHUFFLE_SET_CARD"]:
+            # Reconcile the field cards to the final places supplied by the engine. A
+            # sequence of field swaps is sufficient because the shuffled set stays on field.
+            for destination in msg.get("places", []):
+                if not isinstance(destination, dict):
+                    continue
+                team = int(destination.get("controller", 0))
+                location = int(destination.get("location", 0))
+                sequence = int(destination.get("sequence", 0))
+                code = int(destination.get("code", destination.get("cid", 0)) or 0)
+                if location not in (LOC_MZONE, LOC_SZONE) or not code:
+                    continue
+                dest_key = (team, location, sequence)
+                current_key = next(
+                    (
+                        k
+                        for k, v in self.m_field.items()
+                        if self.uid_to_code.get(v[0]) == code
+                    ),
+                    None,
+                )
+                if current_key is None or current_key == dest_key:
+                    continue
+                current_entry = self.m_field.get(current_key)
+                dest_entry = self.m_field.get(dest_key)
+                if current_entry is None or dest_entry is None:
+                    continue
+                current_loc = {
+                    "controller": current_key[0],
+                    "location": current_key[1],
+                    "sequence": current_key[2],
+                    "code": self.uid_to_code.get(current_entry[0], 0),
+                }
+                dest_loc = {
+                    "controller": team,
+                    "location": location,
+                    "sequence": sequence,
+                    "code": self.uid_to_code.get(dest_entry[0], 0),
+                }
+                await self._translate_event(
+                    {"type": MSG["SWAP"], "card1": current_loc, "card2": dest_loc}
+                )
+        elif t == MSG["SWAP_GRAVE_DECK"]:
+            team = int(msg.get("player", 0))
+            grave_codes = [
+                int(c.get("code", c.get("cid", 0)) or 0)
+                for c in msg.get("grave", [])
+                if isinstance(c, dict)
+            ]
+            extra_codes = [
+                int(c.get("code", c.get("cid", 0)) or 0)
+                for c in msg.get("extra", [])
+                if isinstance(c, dict)
+            ]
+            extra_counts = {}
+            for code in extra_codes:
+                extra_counts[code] = extra_counts.get(code, 0) + 1
+            current_extra = self.extra_pool.get(team, {})
+            current_counts = {
+                code: len(entries) for code, entries in current_extra.items()
+            }
+            # Old Graveyard cards leave from the top. Return Extra Deck monsters to Extra
+            # when the post-swap Extra Deck contains another copy; otherwise return to Deck.
+            pile = self.m_pile.setdefault((team, LOC_GRAVE), [])
+            while pile:
+                uid, _row = pile[-1]
+                code = int(self.uid_to_code.get(uid, 0))
+                to_location = (
+                    LOC_EXTRA
+                    if current_counts.get(code, 0) < extra_counts.get(code, 0)
+                    else LOC_DECK
+                )
+                await self._on_move(
+                    {
+                        "reason": 0,
+                        "card": code,
+                        "from": {
+                            "controller": team,
+                            "location": LOC_GRAVE,
+                            "sequence": len(pile) - 1,
+                            "position": POS_FACEUP_ATTACK,
+                        },
+                        "to": {
+                            "controller": team,
+                            "location": to_location,
+                            "sequence": 0,
+                            "position": POS_FACEDOWN_DEFENSE,
+                        },
+                    }
+                )
+                if pile and pile[-1][0] == uid:
+                    log.warning(
+                        "[Duel] SWAP_GRAVE_DECK: could not move Graveyard card %s; stopping reconciliation",
+                        code,
+                    )
+                    break
+                if to_location == LOC_EXTRA:
+                    current_counts[code] = current_counts.get(code, 0) + 1
+            # The engine's resulting Graveyard order is supplied as card codes.
+            for code in grave_codes:
+                pool = self.uid_by_team_code.get(team, {}).get(code)
+                if not pool:
+                    log.warning(
+                        "[Duel] SWAP_GRAVE_DECK: card %s not found in Deck mirror", code
+                    )
+                    continue
+                await self._on_move(
+                    {
+                        "reason": 0,
+                        "card": code,
+                        "from": {
+                            "controller": team,
+                            "location": LOC_DECK,
+                            "sequence": 0,
+                            "position": POS_FACEDOWN_DEFENSE,
+                        },
+                        "to": {
+                            "controller": team,
+                            "location": LOC_GRAVE,
+                            "sequence": len(
+                                self.m_pile.setdefault((team, LOC_GRAVE), [])
+                            ),
+                            "position": POS_FACEUP_ATTACK,
+                        },
+                    }
+                )
+        elif t == MSG["SWAP"]:
+            a = self._event_card_place(msg.get("card1", {}))
+            b = self._event_card_place(msg.get("card2", {}))
+            if a and b:
+                pa, za, ua, ra = a
+                pb, zb, ub, rb = b
+                if za <= 10 and zb <= 10:
+                    ea = self.m_field.pop(
+                        (
+                            self._team(pa),
+                            int(msg["card1"].get("location", LOC_MZONE)),
+                            int(msg["card1"].get("sequence", 0)),
+                        ),
+                        None,
+                    )
+                    eb = self.m_field.pop(
+                        (
+                            self._team(pb),
+                            int(msg["card2"].get("location", LOC_MZONE)),
+                            int(msg["card2"].get("sequence", 0)),
+                        ),
+                        None,
+                    )
+                    if ea and eb:
+                        ka = (
+                            self._team(pa),
+                            int(msg["card1"].get("location", LOC_MZONE)),
+                            int(msg["card1"].get("sequence", 0)),
+                        )
+                        kb = (
+                            self._team(pb),
+                            int(msg["card2"].get("location", LOC_MZONE)),
+                            int(msg["card2"].get("sequence", 0)),
+                        )
+                        self.m_field[ka], self.m_field[kb] = eb, ea
+                        await self.send_engine_command(
+                            0x1B,
+                            [
+                                0,
+                                self._place_word(pa, za, 0, ea[2]),
+                                self._place_word(pb, zb, 0, eb[2]),
+                                0,
+                            ],
+                        )
+                        for player, zone, entry in ((pa, za, eb), (pb, zb, ea)):
+                            await self.send_engine_command(
+                                1000,
+                                [
+                                    entry[0],
+                                    self._visible_row(
+                                        self._team(player), zone, entry[2], entry[1]
+                                    ),
+                                    0,
+                                    self._table_place(player, zone, 0),
+                                ],
+                            )
+                            if zone < 5 and entry[2] & (
+                                POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE
+                            ):
+                                await self._send_monster_record(player, zone, entry[1])
+        elif t == "field":
+            # The engine sidecar reports effect-modified monster stats after a step.
+            for monster in msg.get("monsters", []):
+                team = int(monster.get("controller", 0))
+                seq = int(monster.get("sequence", 0))
+                position = int(monster.get("position", 0) or 0)
+                if seq >= 5 or not (
+                    position & (POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE)
+                ):
+                    continue
+                entry = self.m_field.get((team, LOC_MZONE, seq))
+                if not entry:
+                    continue
+                uid, row, _old_pos = entry
+                card = GAME.cards.get(row)
+                if card is None:
+                    continue
+                level = int(monster.get("level") or getattr(card, "level", 0) or 0)
+                atk = max(0, int(monster.get("attack", getattr(card, "atk", 0)) or 0))
+                defense = max(
+                    0, int(monster.get("defense", getattr(card, "def", 0)) or 0)
+                )
+                base_atk = max(
+                    0, int(monster.get("base_attack", getattr(card, "atk", 0)) or 0)
+                )
+                base_def = max(
+                    0, int(monster.get("base_defense", getattr(card, "def", 0)) or 0)
+                )
+                player, zone = self._cp(team), seq
+                cid = self._cid(row)
+                await self.send_engine_command(
+                    0x3E9,
+                    [
+                        0,
+                        cid,
+                        int(getattr(card, "race", 0) or 0),
+                        int(getattr(card, "attribute", 0) or 0),
+                    ],
+                )
+                await self.send_engine_command(0x3EA, [0, level, atk, defense])
+                await self.send_engine_command(
+                    0x3EB, [player | (zone << 8), base_atk, base_def, cid]
+                )
+        elif t == MSG["HINT"]:
+            # Hints are consumed by the prompt translator (e.g. SELECTMSG card-list titles);
+            # retain the latest one for diagnostics without emitting a client command.
+            self._last_engine_hint = (
+                int(msg.get("player", 0)),
+                int(msg.get("hint_type", 0)),
+                int(msg.get("hint", 0)),
+                msg.get("hint_text"),
+            )
+        elif t == MSG["FIELD_DISABLED"]:
+            # MSG_FIELD_DISABLED uses two 16-bit side masks; the client mask uses bits 0-4 for
+            # monster zones and 5-9 for Spell/Trap zones, with 1 meaning usable.
+            mask = int(msg.get("field_mask", 0))
+
+            def usable(team):
+                disabled = (mask >> (16 * int(team))) & 0xFFFF
+                value = 0
+                for z in range(5):
+                    if not (disabled & (1 << z)):
+                        value |= 1 << z
+                    if not (disabled & (1 << (8 + z))):
+                        value |= 1 << (5 + z)
+                return value
+
+            own = self._client_team
+            packed = usable(own) | (usable(1 - own) << 16)
+            await self.send_engine_command(1006, [packed, 0, 0, 0])
+            await self.send_engine_command(0x26, [0, 0, 0, 0])
+        elif t == MSG["CARD_TARGET"]:
+            await self._translate_card_link(msg, "target")
+        elif t == MSG["EQUIP"]:
+            await self._translate_card_link(msg, "equip")
+        elif t == MSG["CANCEL_TARGET"]:
+            await self._translate_card_link(msg, "cancel")
+        elif t == MSG["BECOME_TARGET"]:
+            # The engine names the cards selected as targets after the chain link is announced.
+            source = self._chain_links[-1] if self._chain_links else None
+            chain_size = len(self._chain_links)
+            for loc in msg.get("cards", []):
+                target = self._event_card_place(loc)
+                if not target:
+                    continue
+                player, zone, _uid, _row = target
+                await self.send_engine_command(0x19, [player, zone, 0, 0])
+                if source:
+                    relation = (source[0] | (source[1] << 8), player | (zone << 8), 8)
+                    await self._set_duel_relation(relation, True)
+                    self._chain_target_relations.append((chain_size, relation))
+        elif t == MSG["CHAIN_SOLVED"]:
+            chain_size = int(msg.get("chain_size", 0))
+            keep = []
+            for n, relation in self._chain_target_relations:
+                if n == chain_size:
+                    await self._set_duel_relation(relation, False)
+                else:
+                    keep.append((n, relation))
+            self._chain_target_relations = keep
+        elif t in (MSG["ADD_COUNTER"], MSG["REMOVE_COUNTER"]):
+            team = int(msg.get("controller", 0))
+            location = int(msg.get("location", 0))
+            sequence = int(msg.get("sequence", 0))
+            found = self._lookup(team, location, sequence, 0)
+            if found and location in (LOC_MZONE, LOC_SZONE):
+                uid = int(found[0])
+                zone = self._zone(location, sequence)
+                counter_type = int(msg.get("counter_type", 0))
+                counter_kinds = {
+                    1: 0,
+                    0x1002: 42,
+                    3: 6,
+                    4: 15,
+                    5: 8,
+                    6: 4,
+                    8: 11,
+                    0x1009: 39,
+                    10: 18,
+                    0x100E: 37,
+                    15: 10,
+                    16: 21,
+                    17: 3,
+                    22: 24,
+                    24: 12,
+                    0x1019: 40,
+                    27: 2,
+                    28: 7,
+                    29: 17,
+                    30: 9,
+                    32: 13,
+                    0x1021: 43,
+                    34: 19,
+                    35: 20,
+                    37: 5,
+                    0x102A: 36,
+                    0x90: 35,
+                    0x1090: 35,
+                    0x91: 14,
+                    0x94: 16,
+                    0x1096: 41,
+                    0x1097: 22,
+                }
+                kind = counter_kinds.get(counter_type, 38)
+                key = (uid, kind)
+                held = self._counter_counts.get(key, 0)
+                count = max(0, int(msg.get("count", 0)))
+                change = count if t == MSG["ADD_COUNTER"] else -min(count, held)
+                self._counter_counts[key] = max(0, held + change)
+                if change:
+                    await self.send_engine_command(
+                        0x27,
+                        [self._cp(team) | (zone << 8), change & 0xFFFFFFFF, kind, 0],
+                    )
+        elif t == MSG["TOSS_COIN"]:
+            player = self._cp(msg.get("player", 0))
+            results = list(msg.get("results", []))
+            for start in range(0, len(results), 3):
+                coins = results[start : start + 3]
+                faces = sum((1 << i) for i, heads in enumerate(coins) if heads)
+                packed = player | (len(coins) << 6) | (1 << 14)
+                await self.send_engine_command(0x3C, [packed, 0, faces, 0])
+        elif t == MSG["TOSS_DICE"]:
+            player = self._cp(msg.get("player", 0))
+            for face in msg.get("results", []):
+                await self.send_engine_command(0x3D, [player, 0, int(face), 0])
         elif t == MSG["CHAIN_SOLVING"]:
             # The resolving link's own {player, zone, link}, as its ChainSet (Konami's logs).
             n = int(msg.get("chain_size", 1))
@@ -10411,6 +11259,9 @@ class DuelSession:
             )
             await self.send_engine_command(0x34, [player, zone, n, 0])
         elif t == MSG["CHAIN_END"]:
+            for _n, relation in list(self._chain_target_relations):
+                await self._set_duel_relation(relation, False)
+            self._chain_target_relations = []
             self._chain_links = []
         elif t == MSG["SET"]:
             # CardSet: the Set effect after a Set's move (Konami's server sent it).
@@ -10457,14 +11308,21 @@ class DuelSession:
             return
         self._banter = False
         virtual = duel.get("npc_player_id")
-        if not ANNOUNCE_ENABLED or not virtual:
+        if not virtual:
             return
-        npc_id = int(virtual) - 0x70000000
+        npc_id = int(virtual) - NPC_VIRTUAL_BASE
         if npc_id < NPC_FIRST_ID:
             return
-        name = str(
-            GAME.texts.get(NPC_NAME_TEXT + 2 * ((npc_id - NPC_FIRST_ID) // 3), "")
-        ).strip()
+        character = npc_character(virtual)
+        name = (
+            character["name"]
+            if character
+            else str(
+                GAME.texts.get(
+                    NPC_NAME_TEXT + 2 * ((npc_id - NPC_FIRST_ID) // NPC_ID_STEP), ""
+                )
+            ).strip()
+        )
         name = name or f"NPC {npc_id}"
         self._banter = {
             "id": npc_id,
@@ -10473,7 +11331,8 @@ class DuelSession:
             "started": False,
             "turn_reactions": 0,
         }
-        log.info("[Chat] LLM announcements enabled for NPC %s (%s)", npc_id, name)
+        if ANNOUNCE_ENABLED:
+            log.info("[Chat] LLM announcements enabled for NPC %s (%s)", npc_id, name)
 
     def _banter_team(self):
         return 1 - self._client_team  # the engine team the NPC plays
@@ -10486,8 +11345,77 @@ class DuelSession:
             return "duelist"
 
     def _say(self, kind, delay=1.0, card=None, reaction=False):
-        """Scripted NPC dialogue has been removed; LLM announcements use _announce()."""
-        return
+        """Queue a short line from the NPC already assigned to this duel.
+
+        The existing game's NPC name/id remains the chat sender. A character with a profile in
+        NPC_CHARACTER_STYLES speaks its own lines; any other NPC gets generic lines tuned by
+        aggression and caution.
+        """
+        b = self._banter
+        if not isinstance(b, dict) or not ANNOUNCE_ENABLED:
+            return
+
+        npc_name = str(b.get("name", "the opponent"))
+        style = NPC_CHARACTER_STYLES.get(npc_name.casefold(), {})
+        aggression = float(style.get("aggression", 0.0) or 0.0)
+        caution = float(style.get("caution", 0.0) or 0.0)
+        player_name = self._banter_player_name()
+
+        own_lines = (style.get("lines") or {}).get(kind)
+        if own_lines:
+            line = random.choice(own_lines).replace("{p}", player_name)
+            asyncio.create_task(self._banter_send(line, delay))
+            return
+
+        if kind == "greet":
+            if aggression >= 0.45:
+                lines = [
+                    f"{player_name}, I hope you're ready. I won't hold back!",
+                    "Let's settle this with a duel. Show me your strongest moves!",
+                ]
+            elif caution >= 0.65:
+                lines = [
+                    "A duel is won by thinking ahead. I'll be watching every move.",
+                    f"Good luck, {player_name}. Don't underestimate this duel.",
+                ]
+            else:
+                lines = [
+                    f"Good to see you, {player_name}. Let's have a great duel!",
+                    "All right, let's see how this duel plays out!",
+                ]
+        elif kind == "turn":
+            if aggression >= 0.45:
+                lines = [
+                    "My turn. Time to take the initiative!",
+                    "I'll make this turn count!",
+                ]
+            elif caution >= 0.65:
+                lines = [
+                    "I'll consider my options carefully.",
+                    "Every move matters. Let's see...",
+                ]
+            else:
+                lines = [
+                    "My turn! Let's see what the cards have in store.",
+                    "The duel is far from over!",
+                ]
+        elif kind == "direct":
+            lines = ["You left yourself open!", "I'll take that opportunity!"]
+        elif kind == "win":
+            lines = [
+                "That was a worthy duel. I'll remember this victory!",
+                "A good duel, but today the victory is mine.",
+            ]
+        elif kind == "lose":
+            lines = [
+                "You fought well. This time, the victory is yours.",
+                "I lost... I'll learn from this duel and come back stronger.",
+            ]
+        else:
+            return
+
+        line = random.choice(lines)
+        asyncio.create_task(self._banter_send(line, delay))
 
     def _announce(self, action, selected, reason):
         """The NPC says in the duel chat what it is playing, from the LM Studio decision it just made.
@@ -10558,10 +11486,25 @@ class DuelSession:
             result,
             reason,
         )
-        await self.send_engine_command(2, [result, reason, 0, 0])
+        try:
+            await self.send_engine_command(2, [result, reason, 0, 0])
+        except (ConnectionError, OSError):
+            log.info(
+                "[Duel] The result could not be sent to player %s: the connection is gone",
+                self.player_id,
+            )
+        peer = self._pvp_peer()
         found_duel = (
             DUEL_MANAGER.find_duel_for_player(self.player_id) if DUEL_MANAGER else None
         )
+        dlog_link = None
+        if found_duel is not None:
+            try:
+                dlog_link = dlog_finish(
+                    self, found_duel[0], found_duel[1], result, reason, peer
+                )
+            except Exception:
+                log.exception("[DuelLog] Could not keep this duel's log")
         if found_duel is not None:
             duel_id, duel = found_duel
             if not duel.get("recording_saved"):
@@ -10596,17 +11539,25 @@ class DuelSession:
                 )
                 STATE.duel_records = STATE.duel_records[-500:]
         record = STATE.player(self.player_id)
+        opponent_id = 0
+        if found_duel is not None:
+            players = list(found_duel[1].get("players", ()))
+            opponent_id = found_duel[1].get("npc_player_id") or next(
+                (p for p in players if p != self.player_id), 0
+            )
+        head_to_head = None
         if record is not None:
-            record["n_duelall"] = int(record.get("n_duelall", 0)) + 1
-            key = {1: "n_win", 2: "n_lose", 3: "n_draw"}[result]
-            record[key] = int(record.get(key, 0)) + 1
+            head_to_head = count_duel(record, opponent_id, result)
             try:
                 STATE.save()
             except Exception:
                 log.exception("[Duel] Could not save the duel result")
-        wins = int((record or {}).get("n_win", 0))
-        losses = int((record or {}).get("n_lose", 0))
-        draws = int((record or {}).get("n_draw", 0))
+        # The result screen's panels: the record against this opponent, else the lifetime totals.
+        wins, losses, draws = head_to_head or (
+            int((record or {}).get("n_win", 0)),
+            int((record or {}).get("n_lose", 0)),
+            int((record or {}).get("n_draw", 0)),
+        )
         result_data = MessageRecord(
             fields={
                 "name": "resultData",
@@ -10636,7 +11587,7 @@ class DuelSession:
                     }
                 ),
                 MessageRecord(
-                    fields={"name": "regulation", "regulation_id": REGULATION_ID}
+                    fields={"name": "regulation", "regulation_id": login_regulation()}
                 ),
                 MessageRecord(
                     fields={
@@ -10656,6 +11607,7 @@ class DuelSession:
                 ),
                 MessageRecord(
                     fields={"name": "result", "duel_end": 1, "duel_result": result}
+                    | ({"dlogURL": dlog_link} if dlog_link else {})
                 ),
             ],
         )
@@ -10668,6 +11620,10 @@ class DuelSession:
         if front is not None:
             front.npc_native_duel_id = None
         log.info("[Duel] Duel over: result=%s reason=%s", result, reason)
+        if (
+            peer is not None and not peer.duel_ended
+        ):  # the other player's side of the same result
+            await peer._finish_duel({1: 2, 2: 1, 3: 3}[result], reason)
         # The NPC's closing line goes out well after the result, so nothing else is on the front connection
         # while the result screen opens.
         try:
@@ -10705,6 +11661,11 @@ class DuelSession:
         request_evaluations(first, second)
         winner = {1: self.player_id, 2: opponent}.get(result)
         uev_report_result(self.player_id, opponent, winner)
+        try:
+            official_report(self.player_id, opponent, winner)
+            championship_report(self.player_id, opponent, winner)
+        except Exception:
+            log.exception("[Event] A duel's result could not be counted")
 
     def _cmd_place(self, card):
         """The command map's key for an OCG card: hand index, monster slot as the
@@ -10751,6 +11712,101 @@ class DuelSession:
         await self.send_engine_command(CMD_COMMAND_MODE, [MODE_BATTLE, 0, 0, 0])
         duel["field_target"] = True
         return True
+
+    def _position_dialog_uid(self, team, code):
+        """The card the position dialog names, as (uid, where it was found).
+
+        The engine's SELECT_POSITION says only which card code is being summoned, not from where. A copy still in
+        the deck or the Extra Deck is the wrong guess whenever the summon is from the Graveyard, the banished pile
+        or the hand (Monster Reborn, De-Fusion, Call of the Haunted...) and another copy is left in the deck: the
+        dialog then named a card the client holds face down in its deck, and the client closed (the log of
+        2026-12-07 08:35, De-Fusion with a second Elemental HERO Wildheart still in the deck). So the copies the
+        client can see come first: own Graveyard and banished pile, hand, then the Extra Deck, the deck, the
+        opponent's piles, the field, and any copy at all."""
+
+        def in_pile(pile_team):
+            return [
+                entry
+                for (owner, _loc), entries in self.m_pile.items()
+                if owner == pile_team
+                for entry in entries
+                if self.uid_to_code.get(entry[0]) == code
+            ]
+
+        found = in_pile(team)
+        if found:
+            return found[0][0], "graveyard or banished pile"
+        for entry in self.m_hand.get(team, []):
+            if self.uid_to_code.get(entry[0]) == code:
+                return entry[0], "hand"
+        entries = self.extra_pool.get(team, {}).get(code)
+        if entries:
+            return entries[0][0], "extra deck"
+        entries = self.uid_by_team_code.get(team, {}).get(code)
+        if entries:
+            return entries[0][0], "deck"
+        found = in_pile(1 - team)
+        if found:
+            return found[0][0], "opponent's graveyard or banished pile"
+        for value in self.m_field.values():
+            if self.uid_to_code.get(value[0]) == code:
+                return value[0], "field"
+        return (
+            next((u for u, c in self.uid_to_code.items() if c == code), 0),
+            "any copy",
+        )
+
+    def _position_dialog_card_name(self, uid):
+        """Return the YGO3 card id used by the position dialog's CARD_NAME entry.
+
+        SELECT_POSITION carries an engine passcode, while the client's message
+        table expects the card's YGO3 id (the row's cid). Find the row belonging
+        to the UID the dialog will display.
+        """
+        row = 0
+
+        def find_row(entries):
+            for entry in entries:
+                if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                    try:
+                        if int(entry[0]) == uid:
+                            return int(entry[1])
+                    except (TypeError, ValueError):
+                        continue
+            return 0
+
+        # Graveyard/banished piles and hands store (uid, row, ...).
+        for collection in (self.m_pile, self.m_hand):
+            for entries in collection.values():
+                row = find_row(entries)
+                if row:
+                    return self._cid(row)
+
+        # The Extra Deck pool is grouped by team and passcode.
+        for by_code in self.extra_pool.values():
+            for entries in by_code.values():
+                row = find_row(entries)
+                if row:
+                    return self._cid(row)
+
+        # Field entries are (uid, row, position, index).
+        for entry in self.m_field.values():
+            if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                try:
+                    if int(entry[0]) == uid:
+                        return self._cid(int(entry[1]))
+                except (TypeError, ValueError):
+                    pass
+
+        # Other mirrored locations keep their UID/row pair here.
+        for entry in self.card_locations.values():
+            if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                try:
+                    if int(entry[0]) == uid:
+                        return self._cid(int(entry[1]))
+                except (TypeError, ValueError):
+                    pass
+        return 0
 
     async def _reserve_token(self, team, code):
         """A uid for a token the client is about to be asked a position for: the table entry (the token's row) at a
@@ -10959,6 +12015,7 @@ class DuelSession:
             raw.extend(struct.pack(">II", place, mask))
         for key, value in flags:
             raw.extend(struct.pack("BB", key, value))
+        self._last_idle = (dict(commands), list(flags))
         await self.send_message(
             YGO3_SERVER_DUEL,
             {
@@ -11033,7 +12090,6 @@ class DuelSession:
             kind = 6
 
         self.pending_list_indices = []
-        self.pending_list_prompt = prompt
         await self.send_engine_command(1007, [len(cards), maximum, 0, 0])
         for start in range(0, len(rows), 4):
             batch = rows[start : start + 4]
@@ -11079,10 +12135,11 @@ class DuelSession:
         for rel in (0, 1):
             absolute = player if rel == 0 else 1 - player
             base = 16 * rel
-            for slot in range(5):
+            # Match the reference translator's centre-out placement order.
+            for slot in (2, 3, 1, 4, 0):
                 if not mask & (1 << (base + slot)):
                     legal.append((absolute, LOC_MZONE, slot))
-            for slot in range(5):
+            for slot in (2, 3, 1, 4, 0):
                 if not mask & (1 << (base + 8 + slot)):
                     legal.append((absolute, LOC_SZONE, slot))
         log.info(
@@ -11194,8 +12251,16 @@ class DuelSession:
         if t == MSG["ANNOUNCE_ATTRIB"]:
             available = int(prompt.get("available", 1))
             return resp_attrib(available & -available if available else 1)
+        if t == MSG["ANNOUNCE_CARD"]:
+            # The engine supplies legal Konami card codes; choose the first legal declaration.
+            choices = prompt.get("opcodes", [])
+            return _i32(int(choices[0]) if choices else 0)
         if t == MSG["ANNOUNCE_NUMBER"]:
             return resp_number(0)
+        if t == MSG["ROCK_PAPER_SCISSORS"]:
+            return _i32(
+                1
+            )  # rock; the reference placeholder uses the same deterministic answer.
         log.warning("[Duel] No default answer for %s", MSG_NAME.get(t, t))
         return None
 
@@ -11310,17 +12375,9 @@ class DuelSession:
                     return resp_chain(i)
         return self._default_answer(prompt)
 
-    # Sends a message explaining the NPC's duel decision.
-    async def _npc_chat(self, message):
-        log.info("[NPC Chat] %s", message)
-
     # Sends a chat request to the local LM Studio server.
     async def _lm_chat(self, prompt_text):
         self._lm_reasoning = ""
-        import json
-        import re
-        import urllib.request
-        import urllib.error
 
         if not LM_STUDIO_URL or not LM_STUDIO_MODEL:
             return None
@@ -11396,60 +12453,6 @@ class DuelSession:
                 return None
 
         return await asyncio.to_thread(send_request)
-
-    def _enrich_options_with_card_info(self, options):
-        import sqlite3
-
-        db_path = os.environ.get("YGO3_CARD_DB", "")
-        if not db_path or not os.path.isfile(db_path):
-            return options
-
-        # Collect all card IDs present in options
-        card_ids = {
-            opt["code"]
-            for opt in options
-            if isinstance(opt, dict) and "code" in opt and opt["code"]
-        }
-        if not card_ids:
-            return options
-
-        card_info = {}
-        try:
-            conn = sqlite3.connect(db_path)
-            cur = conn.cursor()
-            placeholders = ",".join("?" for _ in card_ids)
-            query = f"""
-                SELECT d.id, t.name, d.atk, d.def, d.level, t.desc
-                FROM datas d
-                JOIN texts t ON d.id = t.id
-                WHERE d.id IN ({placeholders})
-            """
-            for cid, name, atk, defense, level, desc in cur.execute(
-                query, tuple(card_ids)
-            ):
-                # Keep description brief to save prompt tokens
-                short_desc = (desc or "").replace("\r\n", " ").replace("\n", " ")[:160]
-                card_info[cid] = {
-                    "name": name,
-                    "atk": atk,
-                    "def": defense,
-                    "level": level & 0xFF,
-                    "effect": short_desc,
-                }
-            conn.close()
-        except Exception as e:
-            print(f"[LM Studio DB Lookup Warning]: {e}")
-            return options
-
-        enriched = []
-        for opt in options:
-            if isinstance(opt, dict) and opt.get("code") in card_info:
-                item = opt.copy()
-                item.update(card_info[opt["code"]])
-                enriched.append(item)
-            else:
-                enriched.append(opt)
-        return enriched
 
     # Name, type and stats of a card (cards.cdb) for the model's prompt.
     def _lm_card_info(self, code):
@@ -11557,8 +12560,6 @@ class DuelSession:
 
     # Asks LM Studio to choose from legal main-phase and battle actions.
     async def _lm_cpu_answer(self, prompt):
-        import json
-        import re
 
         t = prompt.get("type")
 
@@ -11673,9 +12674,37 @@ class DuelSession:
         )
 
         # ONE prompt: the role, the duel, the legal actions and the rules together (no separate system prompt).
+        npc_persona = ""
+        try:
+            npc_name = str((self._banter or {}).get("name", "")).strip()
+            style = NPC_CHARACTER_STYLES.get(npc_name.casefold())
+            if style:
+                traits = [
+                    f"aggression={float(style.get('aggression', 0.0)):+.2f} (-1 cautious, +1 aggressive)",
+                    f"caution={float(style.get('caution', 0.0)):.2f} (0 spends freely, 1 preserves resources)",
+                ]
+                if style.get("sees"):
+                    traits.append("can read the opponent's face-down cards")
+                if style.get("skills"):
+                    traits.append(
+                        "special skills: " + ", ".join(map(str, style["skills"]))
+                    )
+                if style.get("style"):
+                    traits.append("play style: " + str(style["style"]))
+                if style.get("voice"):
+                    traits.append("voice: " + str(style["voice"]))
+                npc_persona = (
+                    f"ROLEPLAY AS {npc_name}. Character style: "
+                    + "; ".join(traits)
+                    + "\nStay in character while choosing only a legal action. Do not invent actions.\n\n"
+                )
+        except Exception:
+            log.exception("[AI] Could not construct NPC personality context")
+
         prompt_text = (
             LM_DUEL_ROLE
             + "\n\n"
+            + npc_persona
             + self._lm_state_text(player)
             + "\n\n"
             + "PROMPT TYPE: "
@@ -11853,15 +12882,12 @@ class DuelSession:
         """Show a prompt on the client. Returns an answer when the client has no
         window for it, else None (the client will answer)."""
         t = prompt["type"]
-        self.pending_response_kind = None
         duel.pop("field_target", None)
         if t in (MSG["SELECT_IDLECMD"], MSG["SELECT_BATTLECMD"]):
             await self._send_command_map(prompt)
         elif t == MSG["SELECT_EFFECTYN"]:
-            self.pending_response_kind = "bool"
             await self.send_engine_command(0x36, [3, 250, 4])
         elif t == MSG["SELECT_YESNO"]:
-            self.pending_response_kind = "bool"
             await self.send_engine_command(0x36, [2, 270, 0])
         elif t == MSG["SELECT_POSITION"]:
             team = int(prompt.get("player", 0))
@@ -11870,47 +12896,30 @@ class DuelSession:
             ):
                 # A choice between defense positions only has no dialog (Konami's server answered it too).
                 return self._default_answer(prompt)
-            uid = 0
-            for pool in (self.uid_by_team_code, self.extra_pool):
-                entries = pool.get(team, {}).get(int(prompt.get("code", 0)))
-                if entries:
-                    uid = entries[0][0]
-                    break
-            if not uid:
-                # The card may be coming from the Graveyard or the banished pile (Monster Reborn and the
-                # like), which hold their cards in m_pile, so those are searched too.
-                piles = [
-                    entry
-                    for (pile_team, _loc), entries in self.m_pile.items()
-                    if pile_team == team
-                    for entry in entries
-                ]
-                for entry in (
-                    list(self.m_hand[team])
-                    + [(v[0], v[1]) for v in self.m_field.values()]
-                    + piles
-                ):
-                    if self.uid_to_code.get(entry[0]) == int(prompt.get("code", 0)):
-                        uid = entry[0]
-                        break
-            if not uid:
-                # A card of this code somewhere else in the mirror (a copy in a pile), so the dialog has a card.
-                uid = next(
-                    (
-                        u
-                        for u, c in self.uid_to_code.items()
-                        if c == int(prompt.get("code", 0))
-                    ),
-                    0,
-                )
+            uid, source = self._position_dialog_uid(team, int(prompt.get("code", 0)))
+            log.info(
+                "[Duel] SELECT_POSITION dialog: card %s -> uid %s (%s)",
+                prompt.get("code"),
+                uid or None,
+                source,
+            )
             if not uid or (self._reserved_token and self._reserved_token[1] == uid):
                 # A token the effect creates is in no pile, so the client has never seen it: it is shown first, at a
                 # free monster zone, as a card the dialog can name, and arrives with the same uid. (Shown again when
                 # the dialog is asked again.)
                 uid = await self._reserve_token(team, int(prompt.get("code", 0)))
-            self.pending_response_kind = "position"
             positions = int(prompt.get("positions", 0))
             flag = (1 << 16) if positions & POS_FACEUP_DEFENSE else 0
+            # Dialog 0x36 reads its text from the preceding message entries.
+            # Position_dialog() sends TEXT | POSITION (text id 561),
+            # then CARD_NAME | cid. The cid is the Konami card id from the
+            # displayed UID's card row (not the engine passcode or row number).
+            card_cid = self._position_dialog_card_name(uid)
+            await self.send_engine_command(1004, [2, 0, 0, 0])
+            await self.send_engine_command(
+                1005,
+                [(1 << 28) | 561, (5 << 28) | (int(card_cid) & 0xFFFF), 0, 0],
+            )
             await self.send_engine_command(0x36, [8, 327, (uid & 0xFFFF) | flag])
         elif t == MSG["SELECT_OPTION"]:
             if not await self._send_option_dialog(prompt):
@@ -11989,11 +12998,15 @@ class DuelSession:
 
     # Translates a batch of events, then the prompt, if any.
     async def _translate(self, duel, events):
-        for i, msg in enumerate(events):
-            if msg.get("type") == MSG["RETRY"]:
-                log.warning("[Duel] The engine refused the last answer (MSG_RETRY)")
-            self._batch, self._batch_i = events, i
-            await self._translate_event(msg)
+        self._dlog_gate = True
+        try:
+            for i, msg in enumerate(events):
+                if msg.get("type") == MSG["RETRY"]:
+                    log.warning("[Duel] The engine refused the last answer (MSG_RETRY)")
+                self._batch, self._batch_i = events, i
+                await self._translate_event(msg)
+        finally:
+            self._dlog_gate = False
         prompt = next((m for m in reversed(events) if m.get("type") in PROMPTS), None)
         duel["pending_prompt"] = prompt
         if (
@@ -12017,6 +13030,10 @@ class DuelSession:
                         _recordable(event) for event in list(events)[:remaining]
                     )
             auto = await self._translate(duel, events)
+            peer = self._pvp_peer(duel)
+            peer_auto = (
+                await peer._translate(duel, events) if peer is not None else None
+            )
 
             if status == OCG_DUEL_STATUS_END:
                 duel["ended"] = True
@@ -12054,6 +13071,16 @@ class DuelSession:
                     return
 
                 response = auto
+
+            # The other human player: their client answers (its own session pumps the engine on).
+            elif self._pvp(duel) is not None:
+                if peer is None or peer_auto is None:
+                    log.info(
+                        "[Duel] Waiting for the other player's response: %s",
+                        prompt_name,
+                    )
+                    return
+                response = peer_auto
 
             # CPU player: ask LM Studio, then use built-in AI if necessary.
             else:
@@ -12128,6 +13155,11 @@ class DuelSession:
 
     # Answers the engine and pumps it until the next prompt.
     async def _advance_core(self, duel_id, duel, response):
+        # Two players answer on their own connections: one answer is run to the next prompt at a time.
+        async with duel.setdefault("pvp_lock", asyncio.Lock()):
+            await self._advance_core_locked(duel_id, duel, response)
+
+    async def _advance_core_locked(self, duel_id, duel, response):
         status, raw = DUEL_MANAGER.respond_duel(duel_id, response)
         events = parse_messages(raw, strict=False) if raw else []
         duel["ocg_status"] = status
@@ -12457,6 +13489,47 @@ class DuelSession:
                 " ".join(f"{c:#x}{list(p)}" for c, p in recent),
             )
 
+    def _log_board_state(self):
+        """For a crash report: the board as the server holds it (hands, field, piles) and the last command map the
+        client was given, decoded, so what it was holding when it dropped can be read off the log.
+        """
+        try:
+
+            def name(entry):
+                uid, row = entry[0], entry[1]
+                card = GAME.cards.get(int(row)) if row else None
+                return f"{uid}:{row}:{card.name if card else '?'}"
+
+            lines = []
+            for team in (0, 1):
+                lines.append(
+                    f"hand of team {team} (client player {self._cp(team)}): "
+                    + ", ".join(name(e) for e in self.m_hand.get(team, []))
+                )
+            for (team, loc, seq), entry in sorted(self.m_field.items()):
+                lines.append(
+                    f"field team {team} location {loc:#x} sequence {seq}: {name(entry)} position {entry[2]:#x}"
+                )
+            for (team, loc), pile in sorted(self.m_pile.items()):
+                lines.append(
+                    f"pile of team {team} location {loc:#x} ({len(pile)}): "
+                    + ", ".join(name(e) for e in pile)
+                )
+            idle = getattr(self, "_last_idle", None)
+            if idle:
+                for place, mask in sorted(idle[0].items()):
+                    bits = [b for b in range(32) if mask >> b & 1]
+                    lines.append(
+                        f"last command map: player {place & 0xFF} zone {(place >> 8) & 0xFF:#x} "
+                        f"index {place >> 16}: bits {bits}"
+                    )
+                lines.append(f"last command map flags: {idle[1]}")
+            log.info(
+                "[Duel] The board as the server holds it:\n  %s", "\n  ".join(lines)
+            )
+        except Exception:
+            log.exception("[Duel] Could not describe the board")
+
     async def _prompt_again(self, prompt):
         """A choice the engine insists on, closed with nothing picked (right-click, Esc): its list goes again, as
         an answer the engine can't use would only be refused."""
@@ -12510,6 +13583,17 @@ class DuelSession:
         if self.duel_ended or not self.turn_order_complete:
             return
 
+        # Two players: an action is the player's own to make only while the engine asks them.
+        if self._pvp(duel) is not None and command_name in (2, 3, 0x11):
+            asked = duel.get("pending_prompt")
+            if asked is not None and int(asked.get("player", 0)) != self._client_team:
+                log.info(
+                    "[Duel] Ignoring command %r from player %s: the prompt is the opponent's",
+                    command_name,
+                    player_id,
+                )
+                return
+
         try:
             if command_name == 2:
                 await self._handle_menu(duel_id, duel, fields)
@@ -12550,9 +13634,159 @@ class DuelSession:
                 fields,
             )
 
+    # --- A duel between two players ---------------------------------------------------------------------
+    # The duel session was written for one human against an NPC. For two players each connection keeps its own
+    # copy of the client's card table (_init_mirror) and sees the duel from its own side (team_to_client). The
+    # engine is shared: whoever answers pumps it, every batch of engine output is translated for both players,
+    # and a prompt that belongs to the other player is left for their client instead of the CPU's AI.
+
+    def _pvp(self, duel=None):
+        """The duel when it is between two players (no NPC), else None."""
+        if duel is None and DUEL_MANAGER is not None and self.player_id:
+            found = DUEL_MANAGER.find_duel_for_player(self.player_id)
+            duel = found[1] if found else None
+        return duel if duel is not None and duel.get("npc_player_id") is None else None
+
+    def _pvp_peer(self, duel=None):
+        """The other player's duel session, when it is connected."""
+        duel = self._pvp(duel)
+        if duel is None:
+            return None
+        other = next((p for p in duel["players"] if p != self.player_id), None)
+        peer = DUEL_CONNECTIONS.get((self.duel_id, other))
+        return peer if peer is not None and not peer.closed else None
+
+    def _pvp_team(self, duel):
+        """The engine team this player plays: their place in the duel's players."""
+        return list(duel["players"]).index(self.player_id)
+
+    async def _pvp_roshambo(self, duel, hand):
+        """A hand in Rock, Paper, Scissors: nothing happens until both players have one."""
+        hands = duel.setdefault("pvp_hands", {})
+        hands[self.player_id] = hand
+        self.player_hand = hand
+        other_id = next(p for p in duel["players"] if p != self.player_id)
+        peer = self._pvp_peer(duel)
+        if other_id not in hands or peer is None:
+            return
+        mine, theirs = hands[self.player_id], hands[other_id]
+        hands.clear()
+        await self._pvp_roshambo_result(mine, theirs)
+        await peer._pvp_roshambo_result(theirs, mine)
+
+    async def _pvp_roshambo_result(self, mine, theirs):
+        """The result as this player's client is told it: 0 draw, 1 this player chooses, 2 the other does."""
+        self._cancel_Roshambo_timeout()
+        self.player_hand, self.cpu_hand = mine, theirs
+        result = 0 if theirs == mine else (1 if theirs == (mine + 1) % 3 else 2)
+        self.Roshambo_result = result
+        await self.send_engine_command(YGO3_Roshambo_RESOLVE, [result, theirs, mine, 0])
+        if result == 0:
+            await self.send_duel_timer(
+                4, other=Roshambo_TIME
+            )  # a draw: a new hand, restart the clock
+            self._start_Roshambo_timeout()
+            return
+        self.Roshambo_complete = True
+        await self.send_engine_command(
+            YGO3_FIRST_BEGIN, [1 if result == 1 else 0, 0, 0, 0]
+        )
+        if result == 1:
+            self._Roshambo_task = asyncio.create_task(self._pvp_choice_timeout())
+
+    async def _pvp_choice_timeout(self):
+        """The winner who never chooses goes first."""
+        try:
+            await asyncio.sleep(Roshambo_TIME + 5)
+            if self.closed or self.duel_ended or self.turn_order_complete:
+                return
+            self._Roshambo_task = None
+            await self.resolve_turn_order(YGO3_FIRST)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("[Duel] The first/second choice's timeout failed")
+
+    async def _pvp_reseat(self, duel_id, duel, peer):
+        """The engine's first turn is team 0's: with the other player first the duel is rebuilt with the seats swapped."""
+        first, second = duel["players"]
+        deck_first, deck_second = duel["original_decks"]
+        options = dict(duel.get("engine_options") or {})
+        DUEL_MANAGER.remove_duel(duel_id)
+        new_id = DUEL_MANAGER.create_duel(
+            second, first, deck_second, deck_first, **options
+        )
+        new_duel = DUEL_MANAGER.get_duel(new_id)
+        for session in (self, peer):
+            DUEL_CONNECTIONS.pop((duel_id, session.player_id), None)
+            DUEL_CONNECTIONS[(new_id, session.player_id)] = session
+            session.duel_id = new_id
+        for match in PVP_MATCHES.values():
+            if match["native"] == duel_id:
+                match["native"] = new_id
+        await self.process_initial_core_state(new_id, new_duel)
+        log.info(
+            "[Duel] Re-seated duel %s as %s (the other player goes first)",
+            duel_id,
+            new_id,
+        )
+        return new_id, new_duel
+
+    async def _pvp_turn_order(self, duel_id, duel, order):
+        """The Rock, Paper, Scissors winner's choice: both players' boards are set up and the engine starts."""
+        if self.Roshambo_result != 1:
+            return  # only the winner chooses
+        peer = self._pvp_peer(duel)
+        if peer is None:
+            return
+        self._cancel_Roshambo_timeout()
+        other_order = YGO3_SECOND if order == YGO3_FIRST else YGO3_FIRST
+        log.info(
+            "[Duel] Player %s (the winner) chose to go %s: starting the duel between players %s",
+            self.player_id,
+            "first" if order == YGO3_FIRST else "second",
+            duel["players"],
+        )
+        first_player = self.player_id if order == YGO3_FIRST else peer.player_id
+        if duel["players"][0] != first_player:
+            duel_id, duel = await self._pvp_reseat(duel_id, duel, peer)
+        for session, session_order in ((self, order), (peer, other_order)):
+            session._cancel_Roshambo_timeout()
+            session.turn_order, session.turn_order_complete = session_order, True
+            session.game_start_time = time.monotonic()
+            session._start_match_clock()
+            await session.send_duel_timer(0 if session_order == YGO3_FIRST else 1)
+            await session.send_engine_command(
+                YGO3_FIRST_RESOLVE, [session_order, 0, 0, 0]
+            )
+            await session.send_opening_setup(duel, session_order)
+        initial = duel.get("initial_parsed_messages", [])
+        cut = next(
+            (i for i, m in enumerate(initial) if m.get("type") == MSG["NEW_TURN"]),
+            len(initial),
+        )
+        rest = initial[cut:]
+        if not rest and duel.get("pending_prompt"):
+            rest = [duel["pending_prompt"]]
+        await self._pump(
+            duel_id, duel, rest, duel.get("ocg_status", OCG_DUEL_STATUS_AWAITING)
+        )
+
+    async def _pvp_left(self):
+        """This player's connection ended mid-duel: they lose and the other player wins."""
+        duel = self._pvp()
+        if duel is None or self.duel_ended:
+            return
+        log.info(
+            "[Duel] Player %s left a duel between players: it is a loss", self.player_id
+        )
+        try:
+            await self._finish_duel(2, 14)
+        except Exception:
+            log.exception("[Duel] Could not end the duel of a player who left")
+
     # Duel connection loop: entry (0x200A), opening setup, then commands until the duel ends.
     async def handle(self):
-        global DUEL_MANAGER
         log.info("[Duel] Connection from %s", self.addr)
         try:
             if DUEL_MANAGER is None:
@@ -12566,7 +13800,7 @@ class DuelSession:
                 packet = await asyncio.wait_for(
                     read_frame(self.reader), timeout=remaining
                 )
-                message, consumed = decode_message(packet)
+                message, _ = decode_message(packet)
                 fields = message["fields"]
                 request_id = fields.get("request")
                 log.info(
@@ -12600,6 +13834,11 @@ class DuelSession:
 
             self.player_id, self.duel_id = player_id, duel_id
             DUEL_CONNECTIONS[connection_key] = self
+            if (
+                duel.get("npc_player_id") is None
+            ):  # two players: each sees the duel from their own side
+                mine = list(players).index(player_id)
+                self.team_to_client = {mine: 0, 1 - mine: 1}
             opponent_id = next((p for p in players if p != player_id), 0)
             for event in list(STATE.user_events.values()):  # an event's table is taken
                 for event_duel_id, event_duel in (
@@ -12615,8 +13854,11 @@ class DuelSession:
             await self.begin_Roshambo()
 
             while not self.closed:
-                packet = await asyncio.wait_for(read_frame(self.reader), timeout=180)
-                message, consumed = decode_message(packet)
+                # Do not disconnect a player just because they are taking time to
+                # answer a duel prompt. Real socket closure/errors still end the
+                # session, and the duel match clock is enforced independently.
+                packet = await read_frame(self.reader)
+                message, _ = decode_message(packet)
                 fields = message["fields"]
                 request_id = fields.get("request")
                 log.info(
@@ -12626,7 +13868,6 @@ class DuelSession:
                     len(message.get("items", [])),
                 )
                 if request_id == 0x2724:
-                    self.heartbeats += 1
                     continue
                 if request_id == YGO3_CLIENT_DUEL:
                     await self.handle_client_command(player_id, message, packet)
@@ -12642,9 +13883,11 @@ class DuelSession:
                 type(exc).__name__,
             )
             self._log_recent_commands()
+            self._log_board_state()
         except Exception:
             log.exception("[Duel] Session error: %s", self.addr)
         finally:
+            await self._pvp_left()
             self.closed = True
             self._cancel_Roshambo_timeout()
             self._cancel_match_clock()
@@ -12682,13 +13925,13 @@ async def front_client(reader, writer):
 
 # Writes a minimal HTTP/1.1 response.
 # ===========================================================================
-# Hosting tools: BOOSTERPASS codes, moderation (mute, kick), the game's maintenance countdown and live news, state
-# backups, the one-server-per-data-folder lock, the website pages and a local control port.
+# Hosting tools: BOOSTERPASS codes, moderation (mutes and kicks), maintenance countdowns, live news,
+# state backups, the single-server-per-data-folder lock, website pages and a local control port.
 #
-# The hosting tools below provide server administration and website support.
-# `python ygo3_server.py --admin help` lists the operations. They run on the live server through its control port
-# (127.0.0.1 only, token in data/ygo3_admin_token.txt) or, for those that only change saved data, on the state file
-# when no server is running.
+# These tools provide server administration and website support.
+# Run `python ygo3_server.py --admin help` to list the available operations. Operations can target the live server
+# through its local control port (127.0.0.1 only; token in data/ygo3_admin_token.txt), or update saved state
+# directly when the server is stopped, where supported.
 # ===========================================================================
 
 # --- BOOSTERPASS codes ------------------------------------------------------
@@ -13073,37 +14316,6 @@ def data_lock_busy():
 # --- The pages behind the game's links to Konami's old website ---------------
 # yugioh-online.net closed with the game in 2012. A connection DLL that rewrites those links sends them to the HTTP
 # port as /web/ plus the old path; each page says what this server has. /health answers "ok" for a monitor.
-# Each entry increments by +3.
-
-NPC_PLAYER_NAMES = {
-    1879048312: "Yami Yugi",
-    1879048315: "Seto Kaiba",
-    1879048318: "Joey Wheeler",
-    1879048321: "Mai Valentine",
-    1879048324: "Bandit Keith",
-    1879048327: "Maximillion Pegasus",
-    1879048330: "Yami Bakura",
-    1879048333: "Yami Marik",
-    1879048336: "Yugi Muto",
-    1879048339: "Jaden Yuki",
-    1879048342: "Chazz Princeton",
-    1879048345: "Alexis Rhodes",
-    1879048348: "Syrus Truesdale",
-    1879048351: "Hell Kaiser",
-    1879048354: "Vellian Crowler",
-    1879048357: "Aster Phoenix",
-    1879048360: "Jesse Andersen",
-    1879048363: "Yusei Fudo",
-    1879048366: "Jack Atlas",
-    1879048369: "Akiza Izinski",
-    1879048372: "Leo",
-    1879048375: "Luna",
-    1879048378: "Crow Hogan",
-    1879048381: "Carly Carmine",
-    1879048384: "Kalin Kessler",
-}
-
-
 def _public_player_name(player_id):
     try:
         numeric_id = int(player_id)
@@ -13218,95 +14430,6 @@ def _recordable(value, depth=0):
     return str(value)[:240]
 
 
-def _pvp_result_totals():
-    """Results from player-vs-player matches only; NPC duels are practice."""
-    totals = {}
-    for duel in list(STATE.duel_records):
-        if duel.get("npc"):
-            continue
-        first = int(duel.get("player_1_id", 0))
-        second = int(duel.get("player_2_id", 0))
-        if first <= 0 or second <= 0:
-            continue
-        a = totals.setdefault(first, {"wins": 0, "losses": 0, "draws": 0})
-        b = totals.setdefault(second, {"wins": 0, "losses": 0, "draws": 0})
-        winner = duel.get("winner_id")
-        if winner is None:
-            a["draws"] += 1
-            b["draws"] += 1
-        elif int(winner) == first:
-            a["wins"] += 1
-            b["losses"] += 1
-        elif int(winner) == second:
-            b["wins"] += 1
-            a["losses"] += 1
-    return totals
-
-
-def _ranking_rate(row):
-    played = row["wins"] + row["losses"] + row["draws"]
-    return row["wins"] / played if played else 0.0
-
-
-def player_leaderboard(limit=50):
-    totals = _pvp_result_totals()
-    rows = []
-    for player_id, stats in totals.items():
-        player = STATE.player(player_id) or {}
-        rows.append(
-            {
-                "player_id": player_id,
-                "name": str(player.get("pname") or _public_player_name(player_id)),
-                **stats,
-                "duels": stats["wins"] + stats["losses"] + stats["draws"],
-                "win_rate": 100.0 * _ranking_rate(stats),
-            }
-        )
-    rows.sort(
-        key=lambda r: (
-            -r["wins"],
-            -r["ranking_rate(r)"],
-            r["losses"],
-            r["name"].lower(),
-        )
-    )
-    return rows[: max(1, min(int(limit), 100))]
-
-
-def team_leaderboard(limit=50):
-    totals = _pvp_result_totals()
-    rows = []
-    for team_id, team in list(STATE.teams.items()):
-        members = list(team.get("members", {}).keys())
-        aggregate = {"wins": 0, "losses": 0, "draws": 0}
-        for player_id in members:
-            stats = totals.get(int(player_id), {})
-            for key in aggregate:
-                aggregate[key] += int(stats.get(key, 0))
-        played = sum(aggregate.values())
-        if not played:
-            continue
-        rows.append(
-            {
-                "team_id": int(team_id),
-                "name": str(team.get("name") or f"Team {team_id}"),
-                "members": len(members),
-                **aggregate,
-                "duels": played,
-                "win_rate": 100.0 * _ranking_rate(aggregate),
-            }
-        )
-    rows.sort(
-        key=lambda r: (
-            -r["wins"],
-            -r["ranking_rate(r)"],
-            r["losses"],
-            r["name"].lower(),
-        )
-    )
-    return rows[: max(1, min(int(limit), 100))]
-
-
 def feature_api_payload(path):
     """Return JSON-ready feature data. All rendering belongs to the desktop GUI."""
     if path == "/api/features/packs":
@@ -13350,9 +14473,33 @@ def feature_api_payload(path):
                         "unique_cards": len(
                             {c["id"] for t in tiers for c in t["cards"]}
                         ),
+                        "rarity_counts": {t["rarity"]: len(t["cards"]) for t in tiers},
+                        "opening_rule": (
+                            "4 cards from the common tier plus 1 card from a randomly selected higher tier"
+                            if len(tiers) > 1
+                            else "5 cards from the available tier"
+                        ),
                     }
                 )
         return {"loaded": bool(GAME.loaded), "items": items}
+    if path == "/api/features/leaderboard":
+        return {"items": leaderboard_rows(100)}
+    if path == "/api/features/duellogs":
+        return {"items": dlog_items(), "enabled": bool(DUEL_LOGS)}
+    if path == "/api/features/banlists":
+        current = login_regulation()
+        return {
+            "default_id": int(current),
+            "items": [
+                {
+                    "id": int(regulation_id),
+                    "name": str(name),
+                    "is_default": int(regulation_id) == int(current),
+                }
+                for regulation_id, name in banlists()
+            ],
+            "note": "Players can choose a personal deck-validation banlist with !banlist NAME or ID. The stock login protocol still advertises the host-wide regulation, so this preference does not change the banlist shown at login.",
+        }
     if path == "/api/features/replays":
         items = []
         for record in reversed(list(STATE.duel_records)[-200:]):
@@ -13363,6 +14510,13 @@ def feature_api_payload(path):
             }
             items.append(entry)
         return {"items": items}
+    if path.startswith("/api/features/replays/") and path.endswith("/steps"):
+        record = find_replay(path.rsplit("/", 2)[-2])
+        return (
+            {"error": "Recording not found"}
+            if record is None
+            else {"item": replay_steps(record)}
+        )
     if path.startswith("/api/features/replays/"):
         record_id = path.rsplit("/", 1)[-1]
         record = next(
@@ -13373,6 +14527,2581 @@ def feature_api_payload(path):
         normalized = _normalize_replay_sides(record)
         return {"item": _recordable(normalized)}
     return None
+
+
+# ===========================================================================
+# Chat commands, deck problems, reports, banlists and EDOPro decks
+#
+# Chat commands are sent privately to the server: `/p Server COMMAND ...` (a whisper to "Server") or `!COMMAND ...`
+# in any chat. Replies are sent only to the requesting player, one line at a time, even if they are muted.
+# The server uses one shared account, so the banlist used at login
+# is chosen by the host with the `banlist` operation, rather than by each player.
+# ===========================================================================
+
+import base64 as _base64
+
+SERVER_NAME = "Server"
+CHAT_LINE = 110  # a chat line is wrapped here
+CHAT_COMMANDS = (
+    "help", "h", "?", "banlist", "banlists", "draw", "draw5", "where", "pack", "packs",
+    "report", "bug", "flag", "country", "deck", "decks", "events", "event", "enter",
+    "leave", "championship", "champ", "title", "titles", "recipes", "recipe", "replays", "replay",
+)  # fmt: skip
+REPORT_LIMIT = max(
+    0, config_int("report_limit", 5, "YGO3_REPORT_LIMIT")
+)  # reports per player and hour
+REPORT_REASON_MAX = 300
+REPORT_KEEP = 1000
+BUG_WINDOW = (
+    2 * 3600
+)  # a bug report names the player's last duel when it ended within this many seconds
+DRAW_MAX = 10
+PROBLEMS_MAX = 6  # deck problems told in one go
+EXTRA_DECK_KINDS = (
+    2,
+    3,
+    17,
+    18,
+    19,
+)  # Fusion, Synchro and their kin: the card table's kind
+TOKEN_KIND = 10
+UNOBTAINABLE_NAMES = (
+    "Obelisk the Tormentor", "The Winged Dragon of Ra", "Spirit Elimination",
+    "Secret Pass to the Treasures", "Pole Position",
+)  # fmt: skip
+RARITY_NAMES = (
+    "Common",
+    "Rare",
+    "Super Rare",
+    "Ultra Rare",
+    "Secret Rare",
+    "Ultimate Rare",
+)
+PACK_TIER_LIST_MAX = 30
+TRADE_POOL_RUNS = ((1, 14), (15, 23), (24, 32), (33, 40), (41, 48))
+
+
+def login_regulation():
+    """The banlist the game logs in with: the host's choice, else REGULATION_ID."""
+    chosen = getattr(STATE, "login_regulation", None)
+    return int(chosen) if chosen else REGULATION_ID
+
+
+# --- Text helpers -----------------------------------------------------------
+
+
+def wrap_lines(head, items, separator=", ", width=CHAT_LINE):
+    """`head` then the items, wrapped into chat lines of at most `width` characters (at least one item a line)."""
+    lines, line = [], head
+    for i, item in enumerate(items):
+        piece = item + separator if i + 1 < len(items) else item
+        if len(line) + len(piece) > width and line.strip() and line != head:
+            lines.append(line)
+            line = "  "
+        line += piece
+    lines.append(line)
+    return lines
+
+
+def star_match(name, query):
+    """`*` in the query stands for any text: Blue*Dragon finds Blue-Eyes White Dragon. The parts must come in order."""
+    rest = name.lower()
+    for part in (p for p in query.lower().split("*") if p):
+        at = rest.find(part)
+        if at < 0:
+            return False
+        rest = rest[at + len(part) :]
+    return True
+
+
+def parse_chat_command(text, whisper_to=None):
+    """(word, rest) when a chat line is a command to the server, else None."""
+    text = str(text or "").strip()
+    to_server = (
+        isinstance(whisper_to, str)
+        and whisper_to.strip().lower() == SERVER_NAME.lower()
+    )
+    if text.startswith("!"):
+        body = text[1:]
+    elif to_server:
+        body = text[1:] if text.startswith("/") else text
+    else:
+        return None
+    parts = body.strip().split(None, 1)
+    word = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if to_server or word in CHAT_COMMANDS:
+        return word, rest
+    return None
+
+
+# --- Banlists --------------------------------------------------------------
+
+
+def banlist_name(regulation):
+    name = (
+        GAME.texts.get(regulation.name_id, "")
+        if getattr(regulation, "name_id", 0)
+        else ""
+    )
+    return str(name).strip() or f"Banlist {regulation.regulation_id}"
+
+
+def banlists():
+    """[(id, name)] of the game's banlists."""
+    return [(r.regulation_id, banlist_name(r)) for r in GAME.regulations]
+
+
+def regulation_by_id(regulation_id):
+    return next((r for r in GAME.regulations if r.regulation_id == regulation_id), None)
+
+
+def find_banlist(text):
+    """A banlist by id, by exact name (ignoring case) or by a name only one banlist contains."""
+    text = str(text).strip()
+    if not text:
+        return None
+    if text.isdigit() and regulation_by_id(int(text)) is not None:
+        return regulation_by_id(int(text))
+    lowered = text.lower()
+    exact = [r for r in GAME.regulations if banlist_name(r).lower() == lowered]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [r for r in GAME.regulations if lowered in banlist_name(r).lower()]
+    return partial[0] if len(partial) == 1 else None
+
+
+# --- The host's own banlists (EDOPro lflist.conf) ---------------------------
+#
+# Place EDOPro banlist files (any filename ending in .conf) in the data folder's `banlists/` directory. Each list
+# starts with `!Name`, followed by `passcode count` lines; `$whitelist` allows unlisted cards in formats that use it.
+# The server assigns IDs from 21 upwards (the game reserves 1–20). `banlists/ids.json` records each name's ID so
+# an ID is never reassigned to a different list. Lists are loaded with the game data and by the `reload-banlists` operation.
+# Decks are checked against these lists by `!banlist`, Create Duel, events and the `banlist` operation.
+# Installing matching files in the game's data/regulation/<id>.y3r directory, so Edit Deck displays their limits, is the launcher's responsibility, not the server's.
+
+HOST_BANLIST_FIRST_ID = 21
+HOST_BANLIST_NAME_TEXT = (
+    23130  # the game's text number for the first host list; the next lists follow it
+)
+HOST_BANLIST_MAX = 70
+HOST_BANLIST_NAME_MAX = 40
+HOST_BANLISTS = []  # the Regulation objects this section added to GAME.regulations
+
+
+def parse_lflist(text):
+    """[{name, whitelist, cards: [(passcode, copies)]}] from an EDOPro lflist.conf text.
+
+    `#` starts a comment line, `!Name` starts a list, `$whitelist` marks it, and each `passcode count` line (anything
+    after is a comment, `--Name`) adds a card. A count above 3 counts as 3, a negative one as 0; other lines are left out.
+    """
+    lists = []
+    for line in str(text or "").lstrip("\ufeff").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("!"):
+            lists.append({"name": line[1:].strip(), "whitelist": False, "cards": []})
+            continue
+        if not lists:
+            continue
+        if line.lower() == "$whitelist":
+            lists[-1]["whitelist"] = True
+            continue
+        words = line.split()
+        if len(words) < 2:
+            continue
+        try:
+            code, count = int(words[0]), int(words[1])
+        except ValueError:
+            continue
+        if code <= 0:
+            continue
+        lists[-1]["cards"].append((code, max(0, min(3, count))))
+    return [entry for entry in lists if entry["name"]]
+
+
+def lflist_to_lists(entry, cid_of):
+    """([forbidden, limited, semi-limited, three] cid lists, default copies, unknown passcodes).
+
+    `cid_of(passcode)` is the card's Konami id in this game, or None when the game does not have the card. A card at
+    the list's default (3 in a blocklist, 0 in a whitelist) is not kept: it is what an unlisted card gets anyway.
+    """
+    lists = [[], [], [], []]
+    default = 0 if entry.get("whitelist") else 3
+    unknown = 0
+    for code, count in entry.get("cards", ()):
+        cid = cid_of(code)
+        if cid is None:
+            unknown += 1
+            continue
+        if count == default:
+            continue
+        if cid not in lists[count]:
+            lists[count].append(cid)
+    return lists, default, unknown
+
+
+def host_banlist_folder():
+    return Path(DATA_DIR) / "banlists"
+
+
+def _read_banlist_ids(path):
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {
+        str(name): int(number)
+        for name, number in loaded.items()
+        if isinstance(number, int) and not isinstance(number, bool) and number > 0
+    }
+
+
+def load_host_banlists(folder=None, cid_of=None, taken=None):
+    """Read the host's lflist.conf files into GAME.regulations; returns the list of (id, name, unknown cards).
+
+    Safe to call again: the lists it added before are replaced. A name is skipped when a game banlist (or an earlier
+    list) has it already, and at most HOST_BANLIST_MAX lists are served. A problem with one file is logged and that
+    file left out; nothing here stops the server from starting.
+    """
+    folder = Path(folder) if folder is not None else host_banlist_folder()
+    for old in HOST_BANLISTS:
+        if old in GAME.regulations:
+            GAME.regulations.remove(old)
+        GAME.texts.pop(getattr(old, "name_id", None), None)
+    HOST_BANLISTS.clear()
+    if not folder.is_dir():
+        return []
+    if cid_of is None:
+        try:
+            bridge = passcode_bridge()
+        except Exception as exc:
+            log.warning("[Banlist] The host's banlists need cards.cdb: %s", exc)
+            return []
+
+        def cid_of(code):
+            try:
+                rows = bridge.rows_for(code)
+            except Exception:
+                return None
+            return GAME.cards[rows[0]].cid if rows and rows[0] in GAME.cards else None
+
+    if taken is None:
+        taken = {banlist_name(r).lower() for r in GAME.regulations}
+    ids_path = folder / "ids.json"
+    ids = _read_banlist_ids(ids_path)
+    before = dict(ids)
+    report = []
+    for file in sorted(p for p in folder.iterdir() if p.suffix.lower() == ".conf"):
+        try:
+            text = file.read_bytes().decode("utf-8", errors="replace")
+        except OSError as exc:
+            log.warning("[Banlist] %s: %s", file.name, exc)
+            continue
+        for entry in parse_lflist(text):
+            name = entry["name"][:HOST_BANLIST_NAME_MAX]
+            if name.lower() in taken:
+                log.warning(
+                    "[Banlist] %r in %s: the name is taken; left out", name, file.name
+                )
+                continue
+            if len(HOST_BANLISTS) >= HOST_BANLIST_MAX:
+                log.warning(
+                    "[Banlist] %r in %s: the server serves %d at most; left out",
+                    name,
+                    file.name,
+                    HOST_BANLIST_MAX,
+                )
+                continue
+            if name not in ids:
+                ids[name] = (
+                    max(
+                        [HOST_BANLIST_FIRST_ID - 1]
+                        + [r.regulation_id for r in GAME.regulations]
+                        + list(ids.values())
+                    )
+                    + 1
+                )
+            lists, default, unknown = lflist_to_lists(entry, cid_of)
+            name_id = HOST_BANLIST_NAME_TEXT + len(HOST_BANLISTS)
+            regulation = Regulation(
+                regulation_id=ids[name],
+                lists=lists,
+                default_limit=default,
+                name_id=name_id,
+            )
+            GAME.regulations.append(regulation)
+            GAME.texts[name_id] = name
+            HOST_BANLISTS.append(regulation)
+            taken.add(name.lower())
+            report.append((ids[name], name, unknown))
+            if unknown:
+                log.info(
+                    "[Banlist] %r: %d card(s) the game does not have left out",
+                    name,
+                    unknown,
+                )
+    if ids != before:
+        try:
+            ids_path.write_text(
+                json.dumps(ids, indent=2, sort_keys=True), encoding="utf-8"
+            )
+        except OSError as exc:
+            log.warning("[Banlist] %s: %s", ids_path, exc)
+    GAME.regulations.sort(key=lambda r: r.regulation_id)
+    if report:
+        log.info(
+            "[Banlist] %d banlist(s) of the host's: %s",
+            len(report),
+            ", ".join(f"{n} ({i})" for i, n, _ in report),
+        )
+    return report
+
+
+# --- Cards and where they come from ----------------------------------------
+
+_FEATURE_CACHE = {}
+
+
+def _cache(key, build):
+    stamp = (id(GAME), len(GAME.cards))
+    entry = _FEATURE_CACHE.get(key)
+    if entry is None or entry[0] != stamp:
+        entry = _FEATURE_CACHE[key] = (stamp, build())
+    return entry[1]
+
+
+def card_name(row):
+    card = GAME.cards.get(row)
+    return card.name if card is not None else f"card {row}"
+
+
+def is_extra_deck(row):
+    card = GAME.cards.get(row)
+    return card is not None and getattr(card, "kind", 0) in EXTRA_DECK_KINDS
+
+
+def cid_names():
+    """{cid: name} (the first row of each card)."""
+
+    def build():
+        names = {}
+        for row in sorted(GAME.cards):
+            names.setdefault(GAME.cards[row].cid, GAME.cards[row].name)
+        return names
+
+    return _cache("names", build)
+
+
+def cid_rows():
+    """{cid: [rows]}: a card's artworks."""
+
+    def build():
+        rows = {}
+        for row in sorted(GAME.cards):
+            rows.setdefault(GAME.cards[row].cid, []).append(row)
+        return rows
+
+    return _cache("rows", build)
+
+
+def shelf_packs():
+    return [
+        p
+        for p in (getattr(GAME, "packs", []) or [])
+        if int(getattr(p, "pack_type", 0)) == 1
+        and int(p.id) != RENTAL_POOL
+        and pool_rows(p)
+    ]
+
+
+def pack_name(pack):
+    return (
+        str(GAME.texts.get(getattr(pack, "name_id", 0), "") or "").strip()
+        or f"Booster Pack {int(pack.id)}"
+    )
+
+
+def trade_pool_name(pack_id):
+    at = int(pack_id) - EXCHANGE_POOLS.start
+    if 0 <= at < len(TRADE_POOL_RUNS):
+        low, high = TRADE_POOL_RUNS[at]
+        return f"Blister's Trade Card (cards of Booster Packs {low}-{high})"
+    return f"Blister's Trade Card (pool {int(pack_id)})"
+
+
+def card_sources():
+    """[(kind, name, {cids})]: every route a card reaches a player by."""
+
+    def build():
+        def cids(rows):
+            return {GAME.cards[r].cid for r in rows if r in GAME.cards}
+
+        out = []
+        for pack in getattr(GAME, "packs", []) or []:
+            rows = pool_rows(pack)
+            if not rows:
+                continue
+            pid = int(pack.id)
+            if pid in EXCHANGE_POOLS and int(getattr(pack, "pack_type", 0)) == 4:
+                out.append(("trade", trade_pool_name(pid), cids(rows)))
+            elif pid == RENTAL_POOL:
+                out.append(("rental", "Blister's rental", cids(rows)))
+            elif int(getattr(pack, "pack_type", 0)) == 1:
+                out.append(("pack", pack_name(pack), cids(rows)))
+        for entry in getattr(GAME, "structure_decks", []) or []:
+            deck = getattr(entry, "deck", entry)
+            name = (
+                str(GAME.texts.get(getattr(deck, "name_id", 0), "") or "").strip()
+                or "Structure Deck"
+            )
+            out.append(("structure", name, cids(deck.cards())))
+        if GAME.starter_deck is not None:
+            out.append(("free", "your starter deck", cids(GAME.starter_deck.cards())))
+        for name, deck in getattr(GAME, "official_decks", []) or []:
+            out.append(("free", f"the official deck {name}", cids(deck.cards())))
+        return out
+
+    return _cache("sources", build)
+
+
+def routed_cids():
+    return _cache(
+        "routed",
+        lambda: (
+            set().union(*(s[2] for s in card_sources())) if card_sources() else set()
+        ),
+    )
+
+
+def special_cards():
+    """One row per card that no pack, deck, pool or rental gives (a name some routed card has is no gap)."""
+
+    def build():
+        routed = routed_cids()
+        routed_names = {c.name for c in GAME.cards.values() if c.cid in routed}
+        first = {}
+        for row in sorted(GAME.cards):
+            card = GAME.cards[row]
+            if (
+                getattr(card, "kind", 0) == TOKEN_KIND
+                or card.cid in routed
+                or card.name in routed_names
+                or card.name in UNOBTAINABLE_NAMES
+                or card.cid in NEVER_ALLOWED_CARDS
+            ):
+                continue
+            slot = first.get(card.cid)
+            if slot is None or (getattr(card, "art", 0), row) < (
+                getattr(GAME.cards[slot], "art", 0),
+                slot,
+            ):
+                first[card.cid] = row
+        return sorted(first.values())
+
+    return _cache("special", build)
+
+
+def special_tiers():
+    """The Special Pack's cards by rarity (a guess: commons are Spells, Traps and Normal monsters)."""
+    tiers = [[], [], []]
+    for row in special_cards():
+        kind = getattr(GAME.cards[row], "kind", 0)
+        tiers[
+            2 if kind in EXTRA_DECK_KINDS else 0 if kind in (0, 13, 14) else 1
+        ].append(row)
+    return [t for t in tiers if t]
+
+
+# --- Players' decks ---------------------------------------------------------
+
+
+@dataclass
+class DeckView:
+    name: str
+    main: list
+    extra: list
+    side: list
+    source: str  # starter, saved or official
+
+
+def player_decks(player, official=False):
+    """The starter deck, then the saved decks (then the official ones when asked): what Load Deck lists."""
+    out = []
+    starter = GAME.starter_deck
+    if starter is not None:
+        out.append(
+            DeckView(
+                STARTER_DECK_NAME,
+                list(starter.main),
+                list(starter.extra),
+                list(starter.side),
+                "starter",
+            )
+        )
+    for saved in player.get("decks", []):
+        out.append(
+            DeckView(
+                saved.deck_name,
+                rows_of(saved.main),
+                rows_of(saved.extra),
+                rows_of(saved.side),
+                "saved",
+            )
+        )
+    if official:
+        for name, preset in getattr(GAME, "official_decks", []) or []:
+            out.append(
+                DeckView(
+                    name,
+                    list(preset.main),
+                    list(preset.extra),
+                    list(preset.side),
+                    "official",
+                )
+            )
+    return out
+
+
+def held_counts(player):
+    """The cards a player can put in a deck: the collection, less what is lent out, plus what is borrowed."""
+    pid = player["player_id"]
+    held = Counter(player_collection(player))
+    held.subtract(lent_counts(pid))
+    for rental in STATE.rentals:
+        if rental.get("to_id") == pid and rental_active(rental):
+            for part in ("main", "extra", "side"):
+                held.update(rows_of(rental.get(part)))
+    return {row: n for row, n in held.items() if n > 0}
+
+
+_ENGINE_LACKS = {}
+
+
+def engine_lacks(row):
+    """True when the duel engine cannot play a card (no passcode in cards.cdb); False when it can or is not loaded."""
+    if row in _ENGINE_LACKS:
+        return _ENGINE_LACKS[row]
+    lacks = False
+    try:
+        database = DUEL_ENGINE.database if DUEL_ENGINE is not None else None
+        card = GAME.cards.get(row)
+        if database is not None and card is not None:
+            try:
+                database.resolve_ygo3_card(card)
+            except Exception:
+                lacks = True
+    except Exception:
+        lacks = False
+    _ENGINE_LACKS[row] = lacks
+    return lacks
+
+
+def explain_deck(deck, held, regulation):
+    """Why a deck cannot duel, as chat lines (empty when it can). `held` maps rows to the copies a player has."""
+    if regulation is None:
+        return []
+    out = []
+    main, extra, side = deck.main, deck.extra, deck.side
+    if not 40 <= len(main) <= 60:
+        out.append(f"The Main Deck has {len(main)} cards: it needs 40 to 60.")
+    if len(extra) >= 16:
+        out.append(f"The Extra Deck has {len(extra)} cards: at most 15.")
+    if len(side) >= 16:
+        out.append(f"The Side Deck has {len(side)} cards: at most 15.")
+    if any(is_extra_deck(r) for r in GAME.cards):
+        seen = set()
+        for row in main:
+            if is_extra_deck(row) and row not in seen:
+                seen.add(row)
+                out.append(f"{card_name(row)} belongs in the Extra Deck.")
+        for row in extra:
+            if row in GAME.cards and not is_extra_deck(row) and row not in seen:
+                seen.add(row)
+                out.append(f"{card_name(row)} can't be in the Extra Deck.")
+    want, missing = {}, set()
+    for row in list(main) + list(extra) + list(side):
+        card = GAME.cards.get(row)
+        if card is None:
+            if row not in missing:
+                missing.add(row)
+                out.append(f"Card {row} is no card of this server.")
+            continue
+        slot = want.setdefault(card.cid, [row, 0])
+        slot[1] += 1
+    have = Counter()
+    for row, count in held.items():
+        card = GAME.cards.get(row)
+        if card is not None:
+            have[card.cid] += count
+    banlist = banlist_name(regulation)
+    for cid, (row, copies) in want.items():
+        name = card_name(row)
+        limit = regulation.limit(cid)
+        if cid in NEVER_ALLOWED_CARDS:
+            out.append(f"{name} may never be in a deck.")
+        elif (
+            limit == 0 and regulation.default_limit != 0 and cid in regulation.lists[0]
+        ):
+            out.append(f"{name} is Forbidden in {banlist}.")
+        elif limit == 0:
+            out.append(f"{name} isn't one of {banlist}'s cards.")
+        elif copies > limit:
+            out.append(f"{name}: {copies} copies, but {banlist} allows {limit}.")
+        if have[cid] < copies:
+            out.append(f"You hold {have[cid]} {name} but the deck has {copies}.")
+        if any(engine_lacks(r) for r in cid_rows().get(cid, [row])[:1]):
+            out.append(f"{name} can't be played on this server yet.")
+    if len(out) > PROBLEMS_MAX:
+        more = len(out) - PROBLEMS_MAX
+        out = out[:PROBLEMS_MAX] + [f"...and {more} more."]
+    return out
+
+
+def player_regulation_id(player):
+    """A player's preferred deck-validation regulation, falling back to host default."""
+    selected = player.get("banlist_id") if isinstance(player, dict) else None
+    try:
+        selected = int(selected) if selected is not None else None
+    except (TypeError, ValueError):
+        selected = None
+    return (
+        selected
+        if selected is not None and regulation_by_id(selected)
+        else login_regulation()
+    )
+
+
+def deck_problem_lines(player, deck):
+    regulation = regulation_by_id(player_regulation_id(player))
+    problems = explain_deck(deck, held_counts(player), regulation)
+    if not problems:
+        return []
+    return [f'Deck "{deck.name}" can\'t duel:'] + problems
+
+
+# --- The chat commands ------------------------------------------------------
+
+
+def chat_help():
+    return [
+        "Commands (/p Server COMMAND, or !COMMAND in any chat):",
+        "  where CARD - where a card can be had     pack [NAME] - a pack's cards     draw [N] [DECK] - draw cards",
+        "  deck [NAME] - why a deck can't duel      banlist [NAME|ID|default] - your deck-check banlist    flag [CODE|auto] - your flag",
+        "  events / event ID / enter ID / leave - official events     championship [enter|leave] - the Championship",
+        "  title [ID|NAME|clear] - list, wear or take off a title     recipes [NAME] - buy an NPC deck with its cards (BP)",
+        "  replays - your recent duels     replay ID - where to watch one",
+        "  report PLAYER reason - report a player   bug what happened - report a problem",
+    ]
+
+
+def chat_where(arg):
+    query = arg.strip()
+    if len(query.replace("*", "").strip()) < 3:
+        return [
+            "Say at least three letters of the card's name: where Dark Hole. * stands for any text."
+        ]
+    names = cid_names()
+    found = sorted((n, c) for c, n in names.items() if star_match(n, query))
+    if not found:
+        return [f'No card matches "{query}".']
+    exact = [f for f in found if f[0].lower() == query.lower()]
+    if exact:
+        found = exact
+    if len(found) > 5:
+        return wrap_lines(
+            f"{len(found)} cards match; narrow it down: ", [n for n, _ in found[:12]]
+        )
+    lines = []
+    sources = card_sources()
+    for name, cid in found:
+        routes = [f"{kind}: {where}" for kind, where, cids in sources if cid in cids]
+        if not routes:
+            lines.append(
+                f"{name} - no pack, deck or rental gives it"
+                + (
+                    " (the server's Special Pack can)."
+                    if cid_rows().get(cid, [0])[0] in special_cards()
+                    else "."
+                )
+            )
+            continue
+        lines += wrap_lines(f"{name} - ", routes, "; ")
+    return lines
+
+
+def chat_pack(arg):
+    packs = shelf_packs()
+    query = arg.strip()
+    if not query:
+        return wrap_lines(
+            f"Booster Packs ({PACK_COST} BP each): ", [pack_name(p) for p in packs]
+        ) + ["pack NAME lists a pack's cards by rarity."]
+    matches = [p for p in packs if star_match(pack_name(p), query)]
+    exact = [p for p in matches if pack_name(p).lower() == query.lower()]
+    matches = exact or matches
+    if not matches:
+        return [f'No pack matches "{query}".']
+    if len(matches) > 1:
+        return wrap_lines("Several packs match: ", [pack_name(p) for p in matches[:10]])
+    pack = matches[0]
+    lines = [f"{pack_name(pack)}: {len(pool_rows(pack))} cards."]
+    for i in range(len(pack.tiers) - 1, -1, -1):
+        names = sorted({card_name(r) for r in pack.tiers[i]})
+        label = RARITY_NAMES[min(i, len(RARITY_NAMES) - 1)]
+        if len(names) > PACK_TIER_LIST_MAX:
+            lines.append(f"{label}: {len(names)} cards (too many to list).")
+        else:
+            lines += wrap_lines(f"{label}: ", names)
+    return lines
+
+
+def _pick_deck(player, wanted):
+    decks = player_decks(player, official=True)
+    if not wanted:
+        saved = [d for d in decks if d.source == "saved"]
+        return (saved[-1] if saved else decks[0]) if decks else None
+    lowered = wanted.lower()
+    for d in reversed(decks):
+        if d.name.lower() == lowered:
+            return d
+    return next((d for d in reversed(decks) if lowered in d.name.lower()), None)
+
+
+def chat_draw(player, arg, five=False):
+    words = arg.split()
+    count = 5
+    if not five and words and words[0].isdigit():
+        count = max(1, min(DRAW_MAX, int(words.pop(0))))
+    deck = _pick_deck(player, " ".join(words))
+    if deck is None:
+        return (
+            ["You have no deck to draw from."]
+            if not words
+            else [f'No deck named "{" ".join(words)}".']
+        )
+    if not deck.main:
+        return [f'"{deck.name}" has no Main Deck.']
+    hand = secrets.SystemRandom().sample(deck.main, min(count, len(deck.main)))
+    return wrap_lines(f"{deck.name}, {len(hand)} cards: ", [card_name(r) for r in hand])
+
+
+def chat_deck(player, arg):
+    decks = player_decks(player, official=bool(arg.strip()))
+    if arg.strip():
+        deck = _pick_deck(player, arg.strip())
+        if deck is None:
+            return [f'No deck named "{arg.strip()}".']
+        lines = deck_problem_lines(player, deck)
+        return lines or [
+            f'Deck "{deck.name}" can duel under {banlist_name(regulation_by_id(player_regulation_id(player)))}.'
+        ]
+    out = []
+    for deck in decks[:10]:
+        problems = deck_problem_lines(player, deck)
+        out.append(
+            f'"{deck.name}": '
+            + (
+                "can duel."
+                if not problems
+                else problems[1]
+                + (f" (+{len(problems) - 2} more)" if len(problems) > 2 else "")
+            )
+        )
+    return out or ["You have no decks."]
+
+
+def chat_banlist(player, arg):
+    """Show or choose this player's deck-check banlist. Login protocol remains host-wide."""
+    arg = str(arg or "").strip()
+    if arg.lower() in ("default", "auto", "server"):
+        player.pop("banlist_id", None)
+        STATE.save()
+        chosen = regulation_by_id(login_regulation())
+        return [
+            f"Your deck checks now use the server default: {banlist_name(chosen) if chosen else login_regulation()}."
+        ]
+    if arg:
+        selected = find_banlist(arg)
+        if selected is None:
+            return [f'No unique banlist matches "{arg}". Use !banlist to list choices.']
+        player["banlist_id"] = int(selected.regulation_id)
+        STATE.save()
+        return [
+            f"Your deck checks now use {banlist_name(selected)} ({selected.regulation_id})."
+        ]
+    current = regulation_by_id(player_regulation_id(player))
+    lines = [
+        f"Your deck-check banlist: {banlist_name(current) if current else 'unknown'}."
+    ]
+    lines += wrap_lines("Choices: ", [f"{n} ({i})" for i, n in banlists()])
+    lines.append(
+        "Use !banlist NAME or ID to choose one; !banlist default uses the host setting."
+    )
+    lines.append(
+        "Note: the original client login regulation is still host-wide; this preference currently governs server deck validation."
+    )
+    return lines
+
+
+def valid_flags():
+    return list(getattr(GAME, "countries", []) or [])
+
+
+def chat_flag(session, player, arg):
+    arg = arg.strip()
+    flags = valid_flags()
+    if not arg:
+        own = player.get("flag")
+        return [
+            f"Your flag is {session.country}"
+            + (" (chosen)." if own else " (from your game's language).")
+        ]
+    if arg.lower() == "auto":
+        player.pop("flag", None)
+        session.country = LANG_COUNTRY.get(getattr(session, "lang", 1), "GB")
+        STATE.save()
+        return [f"Your flag follows your game's language again: {session.country}."]
+    code = arg.upper()
+    ok = code in flags if flags else (len(code) == 2 and code.isalpha())
+    if not ok:
+        return (
+            wrap_lines("The game has these flags: ", flags)
+            if flags
+            else ["Use a two-letter country code, like GB."]
+        )
+    player["flag"] = code
+    session.country = code
+    STATE.save()
+    return [f"Your flag is {code} now."]
+
+
+# --- Reports ------------------------------------------------------------------
+
+
+def reports_last_hour(player_id, now=None):
+    now = time.time() if now is None else now
+    return sum(
+        1
+        for r in STATE.reports
+        if r["reporter_id"] == player_id and now - r["time"] < 3600
+    )
+
+
+def add_report(reporter, kind, reason, target=None, duel_id=None, now=None):
+    """Stores a report; ValueError when the reporter is over the hourly limit."""
+    now = time.time() if now is None else now
+    if REPORT_LIMIT and reports_last_hour(reporter["player_id"], now) >= REPORT_LIMIT:
+        raise ValueError(
+            f"You have sent {REPORT_LIMIT} reports this hour; try again later."
+        )
+    report = {
+        "id": STATE.next_report_id,
+        "time": now,
+        "kind": kind,  # player or bug
+        "reporter_id": reporter["player_id"],
+        "reporter_name": reporter["pname"],
+        "target_id": target["player_id"] if target else 0,
+        "target_name": target["pname"] if target else "",
+        "reason": str(reason).strip()[:REPORT_REASON_MAX],
+        "duel_id": duel_id,
+        "status": "open",
+        "note": "",
+        "handled_by": "",
+    }
+    STATE.next_report_id += 1
+    STATE.reports.append(report)
+    del STATE.reports[:-REPORT_KEEP]
+    STATE.save()
+    return report
+
+
+def last_duel_record(player_id, now=None):
+    """The id of the player's newest duel record that ended within BUG_WINDOW, or None."""
+    now = time.time() if now is None else now
+    best = None
+    for record in getattr(STATE, "duel_records", []) or []:
+        if player_id not in (record.get("player_1_id"), record.get("player_2_id")):
+            continue
+        try:
+            ended = (
+                datetime.strptime(
+                    str(record.get("date", "")).replace(" UTC", ""), "%Y-%m-%d %H:%M:%S"
+                )
+                .replace(tzinfo=timezone.utc)
+                .timestamp()
+            )
+        except ValueError:
+            continue
+        if now - ended <= BUG_WINDOW and (best is None or ended > best[0]):
+            best = (ended, record.get("id"))
+    return best[1] if best else None
+
+
+def chat_report(player, arg, bug=False):
+    arg = arg.strip()
+    if bug:
+        if not arg:
+            return ["Say what went wrong: bug the opponent's card did nothing."]
+        duel = last_duel_record(player["player_id"])
+        try:
+            report = add_report(player, "bug", arg, duel_id=duel)
+        except ValueError as exc:
+            return [str(exc)]
+        return [
+            f"Thank you. Report #{report['id']} is with the host"
+            + (f" with your last duel (record {duel})." if duel else ".")
+        ]
+    words = arg.split(None, 1)
+    if len(words) < 2:
+        return ["Say who and why: report PLAYER what they did."]
+    target = admin_find_player(words[0])
+    if target is None:
+        return [f'No player named "{words[0]}".']
+    if target["player_id"] == player["player_id"]:
+        return ["You can't report yourself."]
+    try:
+        report = add_report(player, "player", words[1], target=target)
+    except ValueError as exc:
+        return [str(exc)]
+    return [
+        f"Thank you. Report #{report['id']} about {target['pname']} is with the host."
+    ]
+
+
+def run_chat_command(session, player, word, rest):
+    """The lines a chat command answers with."""
+    if not GAME.loaded and word not in ("help", "h", "?", "report", "bug"):
+        return ["The game data is not loaded on this server."]
+    if word in ("help", "h", "?", ""):
+        return chat_help()
+    if word == "where":
+        return chat_where(rest)
+    if word in ("pack", "packs"):
+        return chat_pack(rest)
+    if word == "draw":
+        return chat_draw(player, rest)
+    if word == "draw5":
+        return chat_draw(player, rest, five=True)
+    if word in ("deck", "decks"):
+        return chat_deck(player, rest)
+    if word in ("banlist", "banlists"):
+        return chat_banlist(player, rest)
+    if word in ("flag", "country"):
+        return chat_flag(session, player, rest)
+    if word == "report":
+        return chat_report(player, rest)
+    if word == "bug":
+        return chat_report(player, rest, bug=True)
+    if word in ("events", "event", "enter", "leave"):
+        return chat_event(player, word, rest)
+    if word in ("championship", "champ"):
+        return chat_championship(player, rest)
+    if word in ("title", "titles"):
+        return chat_title(player, rest)
+    if word in ("recipes", "recipe"):
+        return chat_recipes(player, rest)
+    if word in ("replays", "replay"):
+        return chat_replays(player, rest)
+    return chat_help()
+
+
+# --- EDOPro decks (.ydk and ydke://) ---------------------------------------
+
+
+def parse_ydk(text):
+    """(main, extra, side) passcode lists from a .ydk file's text (#main, #extra and !side sections)."""
+    main, extra, side = [], [], []
+    into = main
+    for line in str(text).splitlines():
+        line = line.strip().lstrip("\ufeff")
+        if line.startswith("#"):
+            tag = line[1:].strip().lower()
+            into = {"main": main, "extra": extra}.get(tag, into)
+            continue
+        if line.startswith("!"):
+            into = side if line[1:].strip().lower() == "side" else into
+            continue
+        if line.isdigit() and 0 < int(line) < 2**32:
+            into.append(int(line))
+    return main, extra, side
+
+
+def parse_ydke(link):
+    """(main, extra, side) from ydke://MAIN!EXTRA!SIDE! (base64 of little-endian u32 passcodes)."""
+    link = str(link).strip()
+    if not link.lower().startswith("ydke://"):
+        raise ValueError("not a ydke:// link")
+    parts = link[7:].split("!")
+    if len(parts) < 3:
+        raise ValueError("a ydke:// link has three parts, each ending in !")
+
+    def decode(part):
+        try:
+            raw = _base64.b64decode(part + "=" * (-len(part) % 4), validate=True)
+        except Exception:
+            raise ValueError("a ydke:// part is not base64")
+        if len(raw) % 4:
+            raise ValueError("a ydke:// part is not a list of 32-bit passcodes")
+        return list(struct.unpack(f"<{len(raw) // 4}I", raw))
+
+    return decode(parts[0]), decode(parts[1]), decode(parts[2])
+
+
+def ydk_text(main, extra, side):
+    lines = ["#created by ygo3_server", "#main"] + [str(p) for p in main]
+    lines += ["#extra"] + [str(p) for p in extra] + ["!side"] + [str(p) for p in side]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def ydke_link(main, extra, side):
+    def encode(codes):
+        return _base64.b64encode(struct.pack(f"<{len(codes)}I", *codes)).decode("ascii")
+
+    return "ydke://" + encode(main) + "!" + encode(extra) + "!" + encode(side) + "!"
+
+
+class PasscodeBridge:
+    """Game rows <-> engine passcodes, through cards.cdb (CardDatabase)."""
+
+    def __init__(self, database):
+        self.database = database
+        self._by_row = {}
+        self._cid_of_passcode = None
+
+    def passcode(self, row):
+        if row not in self._by_row:
+            card = GAME.cards.get(row)
+            try:
+                self._by_row[row] = (
+                    int(self.database.resolve_ygo3_card(card))
+                    if card is not None
+                    else None
+                )
+            except Exception:
+                self._by_row[row] = None
+        return self._by_row[row]
+
+    def _reverse(self):
+        if self._cid_of_passcode is None:
+            mapping = getattr(self.database, "_ygo3_cid_passcodes", None) or {}
+            self._cid_of_passcode = {int(p): int(c) for c, p in mapping.items()}
+        return self._cid_of_passcode
+
+    def _name_of(self, passcode):
+        try:
+            row = self.database.connection.execute(
+                "SELECT name FROM texts WHERE id=?", (passcode,)
+            ).fetchone()
+            return str(row[0]) if row and row[0] else None
+        except Exception:
+            return None
+
+    def _alias_of(self, passcode):
+        try:
+            row = self.database.get_card(passcode)
+            alias = int(row["alias"]) if row is not None else 0
+            return alias or passcode
+        except Exception:
+            return passcode
+
+    def rows_for(self, passcode):
+        """The rows (artworks) of the card a passcode names, [] when this game does not have it."""
+        passcode = self._alias_of(passcode)
+        cid = self._reverse().get(passcode)
+        if cid is not None and cid in cid_rows():
+            return cid_rows()[cid]
+        name = self._name_of(passcode)
+        if name:
+            for cid, card_name_ in cid_names().items():
+                if card_name_.lower() == name.lower():
+                    return cid_rows()[cid]
+        return []
+
+
+def deck_from_passcodes(bridge, passcodes, held):
+    """([rows], [unknown passcodes]): each card as the artwork the player holds most of, else its first."""
+    rows, unknown = [], []
+    for passcode in passcodes:
+        candidates = bridge.rows_for(passcode)
+        if not candidates:
+            unknown.append(passcode)
+            continue
+        rows.append(max(candidates, key=lambda r: (held.get(r, 0), -r)))
+    return rows, unknown
+
+
+# ===========================================================================
+# Official events (with the Special Pack prize) and the Championship
+#
+# Both are scheduled by the host and run through chat and ordinary player duels. A duel between two players
+# counts towards an official event that both entered, and towards the Championship match in which they are paired.
+# The game's Stadium lobby and Tournament tile are not implemented; their wire messages have not been verified here.
+# Players enter with `!enter ID` or `!championship enter`, and the server sends their opponents' details by D-Mail.
+# Special Pack odds, prize caps and round time limits are project-specific settings.
+# ===========================================================================
+
+EVENT_KINDS = {  # kind: what its score counts
+    "gunslinger": "streak",
+    "duelist-trial": "wins",
+    "anniversary": "wins",
+    "evolution": "stars",
+    "ultimate": "stars",
+}
+SPECIAL_PACK_CAP = 10  # Special Packs a player can win in one event
+SPECIAL_TIER_ODDS = (
+    70,
+    25,
+    5,
+)  # percent for the commons, the other monsters, the Extra Deck monsters
+EVENT_FIRST_ID = 10000
+CHAMPION_SEATS = 16
+CHAMPION_ROUNDS = ("1st Round", "Quarter-Final", "Semi-Finals", "Final")
+CHAMPION_SEEDS = (
+    1,
+    16,
+    8,
+    9,
+    4,
+    13,
+    5,
+    12,
+    2,
+    15,
+    7,
+    10,
+    3,
+    14,
+    6,
+    11,
+)  # a seat's seed, top seeds meet last
+CHAMP_ROUND_SECONDS = max(
+    60,
+    config_int("championship_round_seconds", 1800, "YGO3_CHAMPIONSHIP_ROUND_SECONDS"),
+)
+TICK_SECONDS = 20
+
+
+# --- Times and options ------------------------------------------------------
+
+
+def parse_when(text, now=None):
+    """A UTC time as unix seconds: `now`, `+30m`/`+2h`/`+3d`, `YYYY-MM-DD HH:MM[:SS]` or an ISO date with T."""
+    now = time.time() if now is None else now
+    text = str(text).strip()
+    if text.lower() == "now":
+        return now
+    match = re.fullmatch(r"\+(\d+)([mhd])", text.lower())
+    if match:
+        return (
+            now + int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
+        )
+    for form in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d",
+    ):
+        try:
+            return (
+                datetime.strptime(text, form).replace(tzinfo=timezone.utc).timestamp()
+            )
+        except ValueError:
+            pass
+    raise ValueError(
+        f"{text!r} is not a time: use now, +2h, +3d or 2026-12-05 18:00 (UTC)"
+    )
+
+
+def fmt_when(stamp):
+    return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def split_options(args, numeric=(), times=()):
+    """(positional, {key: value}) from tokens: `key=value` pairs (a - in the key is _), the rest positional."""
+    positional, options = [], {}
+    for token in args:
+        key, sep, value = token.partition("=")
+        if sep and re.fullmatch(r"[a-z][a-z_-]*", key):
+            key = key.replace("-", "_")
+            if key in numeric:
+                options[key] = _whole(value, key)
+                if options[key] < 0:
+                    raise ValueError(f"{key} must not be negative")
+            elif key in times:
+                options[key] = parse_when(value)
+            else:
+                options[key] = value
+        else:
+            positional.append(token)
+    return positional, options
+
+
+def account_of(player):
+    for account in STATE.accounts.values():
+        if any(p.get("player_id") == player.get("player_id") for p in account.players):
+            return account
+    return None
+
+
+def pay_bp(player, amount):
+    """Adds BP to the player's account (capped); returns the new balance or None."""
+    account = account_of(player)
+    if account is None or amount <= 0:
+        return None
+    account.duel_points = min(BP_LIMIT, max(0, int(account.duel_points) + int(amount)))
+    return account.duel_points
+
+
+def give_cards(player, rows_counts):
+    """Adds cards (row -> copies) to a player's collection; an online player's trunk is sent again."""
+    cards = player.setdefault("cards", {})
+    for row, count in rows_counts.items():
+        cards[row] = cards.get(row, 0) + int(count)
+    session = STATE.online.get(player["player_id"])
+    if session is not None and not session.closed:
+        try:
+            asyncio.get_running_loop().create_task(session.send_collection())
+        except RuntimeError:
+            pass  # no running loop: the player sees them at the next login
+
+
+# --- Official events -----------------------------------------------------------
+
+
+def event_phase(event, now=None):
+    now = time.time() if now is None else now
+    if event["status"] in ("finished", "cancelled"):
+        return event["status"]
+    return (
+        "scheduled"
+        if now < event["start"]
+        else "running" if now < event["end"] else "ended"
+    )
+
+
+def new_official_event(
+    kind, name, start, end, participation_bp=0, threshold=0, threshold_bp=0
+):
+    if kind not in EVENT_KINDS:
+        raise ValueError(f"the kinds are: {', '.join(EVENT_KINDS)}")
+    if not str(name).strip():
+        raise ValueError("an event needs a name")
+    if end <= start:
+        raise ValueError("the event must end after it starts")
+    event_id = max([EVENT_FIRST_ID - 1, *STATE.official_events]) + 1
+    event = {
+        "id": event_id, "kind": kind, "name": str(name).strip()[:40], "start": start, "end": end,
+        "participation_bp": participation_bp, "threshold": threshold, "threshold_bp": threshold_bp,
+        "status": "open", "entrants": {}, "winners": [],
+    }  # fmt: skip
+    STATE.official_events[event_id] = event
+    STATE.save()
+    return event
+
+
+def special_pack_row(rng=None):
+    """One card of the Special Pack, or None when this game data has no card without a route."""
+    tiers = special_tiers()
+    if not tiers:
+        return None
+    rng = rng or secrets.SystemRandom()
+    odds = (
+        SPECIAL_TIER_ODDS[: len(tiers)]
+        if len(tiers) <= len(SPECIAL_TIER_ODDS)
+        else SPECIAL_TIER_ODDS
+    )
+    tier = rng.choices(tiers, weights=odds[: len(tiers)])[0]
+    return rng.choice(tier)
+
+
+def award_special_pack(player, event):
+    """A win's Special Pack: a card for the collection and a D-Mail. Returns the row, or None."""
+    entry = event["entrants"][player["player_id"]]
+    if entry["packs"] >= SPECIAL_PACK_CAP:
+        return None
+    row = special_pack_row()
+    if row is None:
+        return None
+    entry["packs"] += 1
+    give_cards(player, {row: 1})
+    send_host_mail(
+        player["player_id"],
+        "Special Pack",
+        f"{event['name']}: your win earned a Special Pack. It held {card_name(row)} "
+        f"({entry['packs']} of up to {SPECIAL_PACK_CAP} in this event).",
+    )
+    return row
+
+
+def official_report(player_id, opponent_id, winner_id, now=None):
+    """A duel between two players ended: it counts for each official event that is running and that its players entered."""
+    now = time.time() if now is None else now
+    for event in list(STATE.official_events.values()):
+        if event_phase(event, now) != "running":
+            continue
+        for pid in (player_id, opponent_id):
+            entry = event["entrants"].get(pid)
+            player = STATE.player(pid)
+            if entry is None or player is None:
+                continue
+            entry["duels"] += 1
+            if winner_id == pid:
+                entry["wins"] += 1
+                entry["streak"] += 1
+                entry["best_streak"] = max(entry["best_streak"], entry["streak"])
+                entry["score"] = (
+                    entry["best_streak"]
+                    if EVENT_KINDS[event["kind"]] == "streak"
+                    else entry["wins"]
+                )
+                try:
+                    award_special_pack(player, event)
+                except Exception:
+                    log.exception("[Event] Special Pack for player %s failed", pid)
+            else:
+                entry["streak"] = 0
+    STATE.save()
+
+
+def finish_official_event(event, now=None):
+    """Ends an event: pays its BP prizes by D-Mail and names the first place."""
+    now = time.time() if now is None else now
+    if event["status"] in ("finished", "cancelled"):
+        return
+    event["status"] = "finished"
+    ranked = sorted(event["entrants"].items(), key=lambda item: -item[1]["score"])
+    played = [(pid, e) for pid, e in ranked if e["duels"] > 0]
+    top = (
+        played[0][1]["score"]
+        if len(played) >= 2 and played[0][1]["score"] > 0
+        else None
+    )
+    event["winners"] = [
+        pid for pid, e in played if top is not None and e["score"] == top
+    ]
+    for pid, entry in played:
+        player = STATE.player(pid)
+        if player is None:
+            continue
+        prize = event["participation_bp"] if event["participation_bp"] else 0
+        reached = event["threshold"] and entry["score"] >= event["threshold"]
+        prize += event["threshold_bp"] if reached else 0
+        lines = [
+            f"{event['name']} has ended. Your score: {entry['score']} ({entry['wins']} wins in {entry['duels']} duels)."
+        ]
+        if pid in event["winners"]:
+            lines.append(f"You came first of {len(played)} players!")
+        if prize:
+            balance = pay_bp(player, prize)
+            lines.append(
+                f"Prize: {prize} BP"
+                + (f" ({balance} BP now)." if balance is not None else ".")
+            )
+        send_host_mail(pid, "Event results", " ".join(lines))
+
+
+def official_join(player, event_id, now=None):
+    now = time.time() if now is None else now
+    event = STATE.official_events.get(event_id)
+    if event is None or event_phase(event, now) not in ("scheduled", "running"):
+        raise ValueError("No such event is open.")
+    pid = player["player_id"]
+    if pid in event["entrants"]:
+        raise ValueError(f"You are in {event['name']} already.")
+    event["entrants"][pid] = {
+        "score": 0,
+        "streak": 0,
+        "best_streak": 0,
+        "wins": 0,
+        "duels": 0,
+        "packs": 0,
+    }
+    STATE.save()
+    return event
+
+
+def event_line(event, now=None):
+    now = time.time() if now is None else now
+    return (
+        f"#{event['id']} {event['name']} ({event['kind']}, {event_phase(event, now)}, "
+        f"{fmt_when(event['start'])} to {fmt_when(event['end'])}, {len(event['entrants'])} entered)"
+    )
+
+
+def chat_event(player, word, arg):
+    now = time.time()
+    pid = player["player_id"]
+    live = [
+        e
+        for e in STATE.official_events.values()
+        if event_phase(e, now) in ("scheduled", "running")
+    ]
+    arg = arg.strip()
+    if word == "events" or (word == "event" and not arg):
+        if not live:
+            return ["No official event is scheduled."]
+        return [
+            event_line(e, now) for e in sorted(live, key=lambda e: e["start"])[:6]
+        ] + [
+            "event ID shows one; enter ID joins it. Every win earns a Special Pack (up to "
+            f"{SPECIAL_PACK_CAP} an event)."
+        ]
+    if word == "leave":
+        gone = [e for e in live if e["entrants"].pop(pid, None) is not None]
+        if gone:
+            STATE.save()
+        return (
+            [f"You left {', '.join(e['name'] for e in gone)}."]
+            if gone
+            else ["You are in no event."]
+        )
+    if not arg.isdigit():
+        return [f"Say the event's number: {word} 10000."]
+    event = STATE.official_events.get(int(arg))
+    if event is None:
+        return [f"No event #{arg}."]
+    if word == "enter":
+        try:
+            official_join(player, event["id"], now)
+        except ValueError as exc:
+            return [str(exc)]
+        return [
+            f"You are in {event['name']}. Duel other players from {fmt_when(event['start'])}; it ends {fmt_when(event['end'])}."
+        ]
+    lines = [event_line(event, now)]
+    entry = event["entrants"].get(pid)
+    if entry:
+        lines.append(
+            f"Your score: {entry['score']} ({entry['wins']} wins in {entry['duels']} duels, {entry['packs']} Special Packs)."
+        )
+    top = sorted(event["entrants"].items(), key=lambda item: -item[1]["score"])[:5]
+    if top:
+        lines += wrap_lines(
+            "Top: ",
+            [f"{(STATE.player(i) or {}).get('pname', i)} {e['score']}" for i, e in top],
+        )
+    if event["participation_bp"] or event["threshold_bp"]:
+        lines.append(
+            f"Prizes: {event['participation_bp']} BP for playing; {event['threshold_bp']} BP more at a score of {event['threshold']}."
+        )
+    return lines
+
+
+# --- The Championship ---------------------------------------------------------
+
+
+def bracket_seats(players, rng=None):
+    """The 16 seats of the Final: the players drawn into seeds, the top seeds meeting last; the rest are byes (None)."""
+    rng = rng or secrets.SystemRandom()
+    if not 2 <= len(players) <= CHAMPION_SEATS:
+        raise ValueError("a bracket has 2 to 16 players")
+    order = list(players)
+    rng.shuffle(order)
+    return [order[seed - 1] if seed <= len(order) else None for seed in CHAMPION_SEEDS]
+
+
+def champ_pairs(slots):
+    """The matches of a round from the players still in (None for a bye or an empty seat); byes are settled."""
+    matches = []
+    for i in range(0, len(slots), 2):
+        a, b = slots[i], slots[i + 1]
+        done = a is None or b is None
+        matches.append(
+            {
+                "a": a,
+                "b": b,
+                "winner": (a if b is None else b) if done else None,
+                "done": done,
+            }
+        )
+    return matches
+
+
+def new_championship(
+    name,
+    entry_open,
+    entry_close,
+    start,
+    min_duels=0,
+    participation_bp=0,
+    finalist_bp=0,
+    winner_bp=0,
+):
+    if not str(name).strip():
+        raise ValueError("a Championship needs a name")
+    if not entry_open < entry_close <= start:
+        raise ValueError("entries must open, then close, then the Championship starts")
+    if start - entry_open > 86400:
+        raise ValueError(
+            "entry opening, closing and the start must fall within one day"
+        )
+    for other in STATE.championships.values():
+        if other["status"] not in ("cancelled",) and abs(other["start"] - start) < 3600:
+            raise ValueError(
+                f"#{other['id']} {other['name']} starts within an hour of that"
+            )
+    champ_id = max([0, *STATE.championships]) + 1
+    champ = {
+        "id": champ_id, "name": str(name).strip()[:40], "entry_open": entry_open, "entry_close": entry_close,
+        "start": start, "min_duels": min_duels, "participation_bp": participation_bp,
+        "finalist_bp": finalist_bp, "winner_bp": winner_bp, "status": "scheduled", "entrants": [],
+        "seats": [], "round": 0, "matches": [], "deadline": 0.0, "winner": 0, "finalists": [], "drawn": [],
+    }  # fmt: skip
+    STATE.championships[champ_id] = champ
+    STATE.save()
+    return champ
+
+
+def pname(pid):
+    return (STATE.player(pid) or {}).get("pname", f"player {pid}") if pid else "nobody"
+
+
+def champ_open(now=None):
+    now = time.time() if now is None else now
+    return next(
+        (
+            c
+            for c in STATE.championships.values()
+            if c["status"] == "scheduled" and c["entry_open"] <= now < c["entry_close"]
+        ),
+        None,
+    )
+
+
+def champ_enter(player, now=None):
+    champ = champ_open(now)
+    if champ is None:
+        raise ValueError("No Championship is taking entries.")
+    pid = player["player_id"]
+    if pid in champ["entrants"]:
+        raise ValueError(f"You are entered in {champ['name']} already.")
+    if int(player.get("n_duelall", 0)) < champ["min_duels"]:
+        raise ValueError(
+            f"{champ['name']} needs {champ['min_duels']} duels played; you have {player.get('n_duelall', 0)}."
+        )
+    champ["entrants"].append(pid)
+    STATE.save()
+    return champ
+
+
+def _announce_round(champ, now):
+    name = CHAMPION_ROUNDS[champ["round"]]
+    until = fmt_when(champ["deadline"])
+    for match in champ["matches"]:
+        if match["done"]:
+            continue
+        for me, other in ((match["a"], match["b"]), (match["b"], match["a"])):
+            send_host_mail(
+                me,
+                f"Cup: round {champ['round'] + 1}",
+                f"{champ['name']}, {name}: you play {pname(other)}. Duel them (a normal player duel) before {until}. "
+                "Without a result the one online goes on; neither online, both are out.",
+            )
+
+
+def draw_championship(champ, now=None):
+    """At its start: draws up to 16 entrants into the bracket, or cancels below two."""
+    now = time.time() if now is None else now
+    entrants = [p for p in champ["entrants"] if STATE.player(p) is not None]
+    if len(entrants) < 2:
+        champ["status"] = "cancelled"
+        for pid in entrants:
+            send_host_mail(
+                pid,
+                "Cup cancelled",
+                f"{champ['name']}: fewer than two players entered, so it was cancelled.",
+            )
+        STATE.save()
+        return
+    rng = secrets.SystemRandom()
+    drawn = (
+        entrants
+        if len(entrants) <= CHAMPION_SEATS
+        else rng.sample(entrants, CHAMPION_SEATS)
+    )
+    for pid in entrants:
+        if pid not in drawn:
+            send_host_mail(
+                pid,
+                "Cup: not drawn",
+                f"{champ['name']}: more players entered than the 16 seats, and the draw did not pick you.",
+            )
+    champ.update(
+        status="running", drawn=drawn, seats=bracket_seats(drawn, rng), round=0
+    )
+    champ["matches"] = champ_pairs(champ["seats"])
+    champ["deadline"] = now + CHAMP_ROUND_SECONDS
+    for pid in drawn:
+        send_host_mail(
+            pid,
+            "Cup: drawn",
+            f"{champ['name']}: you are one of {len(drawn)} in the Final. Your opponents come by D-Mail.",
+        )
+    _settle_round(champ, now)
+
+
+def _settle_round(champ, now):
+    """Moves on while every match of the round is done; announces the round when players have to duel."""
+    while champ["status"] == "running" and all(m["done"] for m in champ["matches"]):
+        winners = [m["winner"] for m in champ["matches"]]
+        if champ["round"] == len(CHAMPION_ROUNDS) - 1:
+            return finish_championship(champ, now)
+        champ["round"] += 1
+        champ["matches"] = champ_pairs(winners)
+        champ["deadline"] = now + CHAMP_ROUND_SECONDS
+    if champ["status"] == "running":
+        _announce_round(champ, now)
+    STATE.save()
+
+
+def finish_championship(champ, now=None):
+    final = (
+        champ["matches"][0]
+        if champ["matches"]
+        else {"a": None, "b": None, "winner": None}
+    )
+    champ["status"] = "finished"
+    champ["winner"] = final["winner"] or 0
+    champ["finalists"] = [p for p in (final["a"], final["b"]) if p]
+    for pid in champ["drawn"]:
+        player = STATE.player(pid)
+        if player is None:
+            continue
+        prize = champ["participation_bp"] + (
+            champ["finalist_bp"] if pid in champ["finalists"] else 0
+        )
+        prize += champ["winner_bp"] if pid == champ["winner"] else 0
+        text = f"{champ['name']} is over. " + (
+            f"{pname(champ['winner'])} won it." if champ["winner"] else "Nobody won it."
+        )
+        if prize:
+            balance = pay_bp(player, prize)
+            text += f" Prize: {prize} BP" + (
+                f" ({balance} BP now)." if balance is not None else "."
+            )
+        send_host_mail(pid, "Cup results", text)
+    STATE.save()
+
+
+def champ_set_winner(champ, pid, now=None):
+    """Records the winner of the current round's match that `pid` plays; False when none is open."""
+    now = time.time() if now is None else now
+    for match in champ["matches"]:
+        if not match["done"] and pid in (match["a"], match["b"]):
+            match.update(winner=pid, done=True)
+            _settle_round(champ, now)
+            return True
+    return False
+
+
+def championship_report(player_id, opponent_id, winner_id, now=None):
+    """A duel between two players ended: it settles their Championship match when they are paired in the round."""
+    if not winner_id:
+        return
+    for champ in STATE.championships.values():
+        if champ["status"] != "running":
+            continue
+        for match in champ["matches"]:
+            if not match["done"] and {match["a"], match["b"]} == {
+                player_id,
+                opponent_id,
+            }:
+                champ_set_winner(champ, winner_id, now)
+                return
+
+
+def champ_tick(now=None):
+    now = time.time() if now is None else now
+    for champ in list(STATE.championships.values()):
+        if champ["status"] == "scheduled" and now >= champ["start"]:
+            draw_championship(champ, now)
+        elif champ["status"] == "running" and now >= champ["deadline"]:
+            for match in champ["matches"]:
+                if match["done"]:
+                    continue
+                online = [p for p in (match["a"], match["b"]) if p in STATE.online]
+                match.update(winner=online[0] if len(online) == 1 else None, done=True)
+            _settle_round(champ, now)
+
+
+def official_tick(now=None):
+    now = time.time() if now is None else now
+    for event in list(STATE.official_events.values()):
+        if event_phase(event, now) == "ended":
+            finish_official_event(event, now)
+    champ_tick(now)
+    STATE.save()
+
+
+async def official_ticker():
+    """Starts and ends the events and the Championship on time."""
+    while True:
+        await asyncio.sleep(TICK_SECONDS)
+        try:
+            official_tick()
+        except Exception:
+            log.exception("[Event] The events' ticker failed")
+
+
+def champ_line(champ, now=None):
+    now = time.time() if now is None else now
+    text = f"#{champ['id']} {champ['name']} ({champ['status']}): entries {fmt_when(champ['entry_open'])} to {fmt_when(champ['entry_close'])}, starts {fmt_when(champ['start'])}, {len(champ['entrants'])} entered"
+    if champ["status"] == "running":
+        text += (
+            f", {CHAMPION_ROUNDS[champ['round']]} until {fmt_when(champ['deadline'])}"
+        )
+    if champ["status"] == "finished":
+        text += (
+            f", won by {pname(champ['winner'])}" if champ["winner"] else ", no winner"
+        )
+    return text
+
+
+def chat_championship(player, arg):
+    now = time.time()
+    pid = player["player_id"]
+    arg = arg.strip().lower()
+    if arg in ("enter", "join"):
+        try:
+            champ = champ_enter(player, now)
+        except ValueError as exc:
+            return [str(exc)]
+        return [
+            f"You are entered in {champ['name']}. The draw is {fmt_when(champ['start'])}."
+        ]
+    if arg in ("leave", "withdraw"):
+        champ = champ_open(now)
+        if champ is None or pid not in champ["entrants"]:
+            return ["You are not entered in a Championship that takes entries."]
+        champ["entrants"].remove(pid)
+        STATE.save()
+        return [f"You left {champ['name']}."]
+    shown = [
+        c
+        for c in STATE.championships.values()
+        if c["status"] in ("scheduled", "running")
+    ]
+    if not shown:
+        return ["No Championship is scheduled."]
+    lines = []
+    for champ in sorted(shown, key=lambda c: c["start"]):
+        lines.append(champ_line(champ, now))
+        if champ["status"] == "running":
+            mine = next(
+                (
+                    m
+                    for m in champ["matches"]
+                    if not m["done"] and pid in (m["a"], m["b"])
+                ),
+                None,
+            )
+            if mine:
+                other = mine["b"] if mine["a"] == pid else mine["a"]
+                lines.append(
+                    f"Your match: {pname(other)}, before {fmt_when(champ['deadline'])}."
+                )
+    if champ_open(now):
+        lines.append("championship enter joins the one taking entries.")
+    return lines
+
+
+# --- Operations (the host's) ---------------------------------------------------
+
+
+def ensure_game():
+    if not GAME.loaded:
+        try:
+            init_game_data()
+        except Exception as exc:
+            raise ValueError(f"the game data could not be loaded: {exc}")
+    if not GAME.loaded:
+        raise ValueError("this needs the game's data, which is not loaded")
+
+
+def passcode_bridge():
+    database = DUEL_ENGINE.database if DUEL_ENGINE is not None else None
+    if database is None:
+        try:
+            database = CardDatabase(DEFAULT_DATABASE)
+        except Exception as exc:
+            raise ValueError(f"cards.cdb could not be opened: {exc}")
+    return PasscodeBridge(database)
+
+
+def _admin_banlists(args):
+    ensure_game()
+    current = login_regulation()
+    return "\n".join(
+        f"{i}\t{n}" + ("\t(in force)" if i == current else "") for i, n in banlists()
+    )
+
+
+def _admin_reload_banlists(args):
+    ensure_game()
+    folder = host_banlist_folder()
+    if not folder.is_dir():
+        return f"no banlists folder: put EDOPro lflist.conf files in {folder}"
+    report = load_host_banlists()
+    if not report:
+        return f"no banlists found in {folder} (files must end in .conf)"
+    return "\n".join(
+        f"{i}\t{n}" + (f"\t({u} cards the game does not have left out)" if u else "")
+        for i, n, u in report
+    )
+
+
+def _admin_banlist(args):
+    ensure_game()
+    if not args:
+        regulation = regulation_by_id(login_regulation())
+        return f"{login_regulation()}\t{banlist_name(regulation) if regulation else 'unknown'}"
+    if " ".join(args).strip().lower() in ("default", "auto", "any"):
+        STATE.login_regulation = None
+        STATE.save()
+        return f"the banlist is the default again ({REGULATION_ID})"
+    regulation = find_banlist(" ".join(args))
+    if regulation is None:
+        raise ValueError(f"no banlist {' '.join(args)!r} (banlists lists them)")
+    STATE.login_regulation = regulation.regulation_id
+    STATE.save()
+    return f"players log in with {banlist_name(regulation)} ({regulation.regulation_id}) from now on"
+
+
+def _admin_reports(args):
+    status = args[0].lower() if args else "open"
+    rows = [
+        r for r in reversed(STATE.reports) if status == "all" or r["status"] == status
+    ]
+    if status not in ("all", "open", "handled", "dismissed"):
+        raise ValueError("usage: reports [open|handled|dismissed|all]")
+    if not rows:
+        return f"no {status} reports"
+    return "\n".join(
+        f"#{r['id']}\t{r['status']}\t{fmt_when(r['time'])}\t{r['reporter_name']}"
+        + (f" -> {r['target_name']}" if r["target_name"] else " (bug)")
+        + f"\t{r['reason']}"
+        + (f"\t(duel {r['duel_id']})" if r.get("duel_id") else "")
+        + (f"\tnote: {r['note']}" if r["note"] else "")
+        for r in rows[:50]
+    )
+
+
+def _close_report(args, status):
+    if not args or not args[0].isdigit():
+        raise ValueError(
+            f"usage: {'handle' if status == 'handled' else 'dismiss'}-report ID [NOTE...]"
+        )
+    report = next((r for r in STATE.reports if r["id"] == int(args[0])), None)
+    if report is None:
+        raise ValueError(f"no report #{args[0]}")
+    report.update(
+        status=status, note=" ".join(args[1:])[:REPORT_REASON_MAX], handled_by="host"
+    )
+    STATE.save()
+    return f"report #{report['id']} {status}"
+
+
+def _admin_handle_report(args):
+    return _close_report(args, "handled")
+
+
+def _admin_dismiss_report(args):
+    return _close_report(args, "dismissed")
+
+
+def _card_by_text(text):
+    """The cid of the one card a name (or `*` pattern) names; ValueError with candidates when it is not one."""
+    names = cid_names()
+    exact = [c for c, n in names.items() if n.lower() == text.lower()]
+    found = exact or [c for c, n in names.items() if star_match(n, text)]
+    if not found:
+        raise ValueError(f"no card matches {text!r}")
+    if len(found) > 1:
+        raise ValueError(
+            "several cards match: " + ", ".join(sorted(names[c] for c in found)[:8])
+        )
+    return found[0]
+
+
+def _admin_give_cards(args):
+    if len(args) < 2:
+        raise ValueError(
+            "usage: give-cards PLAYER CARD [COPIES]  (COPIES defaults to 1; a card name may be several words)"
+        )
+    ensure_game()
+    player = _target(args, "give-cards PLAYER CARD [COPIES]")
+    rest = args[1:]
+    copies = 1
+    if len(rest) > 1 and rest[-1].isdigit():
+        copies = _whole(rest.pop(), "COPIES")
+    if not 1 <= copies <= 99:
+        raise ValueError("COPIES must be 1 to 99")
+    cid = _card_by_text(" ".join(rest))
+    row = cid_rows()[cid][0]
+    give_cards(player, {row: copies})
+    send_host_mail(
+        player["player_id"],
+        "Cards from host",
+        f"The host gave you {copies} x {card_name(row)}.",
+    )
+    STATE.save()
+    return f"gave {copies} x {card_name(row)} to {player['pname']}"
+
+
+def _admin_unlock_cards(args):
+    ensure_game()
+    player = _target(args, "unlock-cards PLAYER")
+    held = Counter(player_collection(player))
+    gift = {}
+    for cid, rows in cid_rows().items():
+        if (
+            getattr(GAME.cards[rows[0]], "kind", 0) == TOKEN_KIND
+            or GAME.cards[rows[0]].name in UNOBTAINABLE_NAMES
+        ):
+            continue
+        have = sum(held[r] for r in rows)
+        if cid not in NEVER_ALLOWED_CARDS and have < 3:
+            gift[rows[0]] = 3 - have
+    if not gift:
+        return f"{player['pname']} holds three of every card already"
+    give_cards(player, gift)
+    send_host_mail(
+        player["player_id"],
+        "Cards from host",
+        f"The host unlocked {len(gift)} cards for you (three copies each).",
+    )
+    STATE.save()
+    return f"gave {player['pname']} the missing copies of {len(gift)} cards"
+
+
+def _admin_decks(args):
+    ensure_game()
+    player = _target(args, "decks PLAYER")
+    return (
+        "\n".join(
+            f"{d.name}\t{len(d.main)} main, {len(d.extra)} extra, {len(d.side)} side\t({d.source})"
+            for d in player_decks(player)
+        )
+        or "no decks"
+    )
+
+
+def _admin_export_deck(args):
+    if len(args) < 2:
+        raise ValueError("usage: export-deck PLAYER DECK [FILE.ydk]")
+    ensure_game()
+    player = _target(args, "export-deck PLAYER DECK [FILE.ydk]")
+    target_file = (
+        args[-1] if len(args) > 2 and args[-1].lower().endswith(".ydk") else None
+    )
+    name = " ".join(args[1:-1] if target_file else args[1:])
+    deck = _pick_deck(player, name)
+    if deck is None or name.lower() not in deck.name.lower():
+        raise ValueError(f"{player['pname']} has no deck {name!r} (decks lists them)")
+    bridge = passcode_bridge()
+    parts, lost = [], []
+    for rows in (deck.main, deck.extra, deck.side):
+        codes = []
+        for row in rows:
+            code = bridge.passcode(row)
+            (codes.append(code) if code else lost.append(card_name(row)))
+        parts.append(codes)
+    note = (
+        f" ({len(lost)} cards have no passcode and were left out: {', '.join(sorted(set(lost))[:5])})"
+        if lost
+        else ""
+    )
+    if target_file:
+        Path(target_file).write_text(ydk_text(*parts), encoding="utf-8", newline="")
+        return f"wrote {deck.name} to {target_file}{note}"
+    return ydke_link(*parts) + note
+
+
+def _admin_import_deck(args):
+    if len(args) < 2:
+        raise ValueError("usage: import-deck PLAYER FILE.ydk|ydke://LINK [NAME...]")
+    ensure_game()
+    player = _target(args, "import-deck PLAYER SOURCE [NAME...]")
+    source = args[1]
+    if source.lower().startswith("ydke://"):
+        main, extra, side = parse_ydke(source)
+        default = "EDOPro deck"
+    else:
+        path = Path(source)
+        if not path.is_file():
+            raise ValueError(f"no file {source!r}")
+        main, extra, side = parse_ydk(
+            path.read_text(encoding="utf-8-sig", errors="replace")
+        )
+        default = path.stem
+    name = (" ".join(args[2:]) or default).strip()[:20]
+    held = held_counts(player)
+    bridge = passcode_bridge()
+    rows, unknown = [], []
+    for codes in (main, extra, side):
+        got, lost = deck_from_passcodes(bridge, codes, held)
+        rows.append(got)
+        unknown += lost
+    if not rows[0]:
+        raise ValueError("the deck has no card this game knows")
+    decks = player.setdefault("decks", [])
+    decks[:] = [d for d in decks if d.deck_name != name]
+    deck_id = max([1000, *(d.deck_id for d in decks)]) + 1
+    decks.append(
+        Deck(
+            deck_id=deck_id,
+            deck_name=name,
+            main=struct.pack(f">{len(rows[0])}H", *rows[0]),
+            extra=struct.pack(f">{len(rows[1])}H", *rows[1]),
+            side=struct.pack(f">{len(rows[2])}H", *rows[2]),
+        )
+    )
+    del decks[:-MAX_DECKS]
+    STATE.save()
+    view = DeckView(name, rows[0], rows[1], rows[2], "saved")
+    problems = explain_deck(view, held, regulation_by_id(login_regulation()))
+    text = f"saved {name} for {player['pname']}: {len(rows[0])} main, {len(rows[1])} extra, {len(rows[2])} side"
+    if unknown:
+        text += f"; {len(unknown)} cards are not in this game (passcodes {', '.join(map(str, unknown[:6]))})"
+    if problems:
+        text += "\nit can't duel yet:\n  " + "\n  ".join(problems)
+    return text
+
+
+def _admin_events(args):
+    onow = time.time()
+    rows = [
+        event_line(e, onow)
+        for e in sorted(STATE.official_events.values(), key=lambda e: e["id"])
+    ]
+    return "\n".join(rows) or "no official events"
+
+
+def _event_arg(args, usage):
+    if not args or not args[0].isdigit() or int(args[0]) not in STATE.official_events:
+        raise ValueError(f"usage: {usage} (events lists the numbers)")
+    return STATE.official_events[int(args[0])]
+
+
+def _admin_create_event(args):
+    positional, options = split_options(
+        args, numeric=("participation_bp", "threshold", "threshold_bp"), times=()
+    )
+    if len(positional) < 4:
+        raise ValueError(
+            f"usage: create-event KIND NAME START END [participation_bp=N] [threshold=N] [threshold_bp=N]  (kinds: {', '.join(EVENT_KINDS)}; times UTC: 2026-12-01 18:00, +2h, now)"
+        )
+    kind, name, start, end = positional[:4]
+    now = time.time()
+    event = new_official_event(
+        kind, name, parse_when(start, now), parse_when(end, now), **options
+    )
+    return f"created event #{event['id']}: {event_line(event)}"
+
+
+def _admin_edit_event(args):
+    event = _event_arg(
+        args,
+        "edit-event ID [name=..] [start=..] [end=..] [participation_bp=N] [threshold=N] [threshold_bp=N]",
+    )
+    _, options = split_options(
+        args[1:],
+        numeric=("participation_bp", "threshold", "threshold_bp"),
+        times=("start", "end"),
+    )
+    if event["status"] != "open":
+        raise ValueError("only an open event can be edited")
+    for key, value in options.items():
+        if key not in (
+            "name",
+            "start",
+            "end",
+            "participation_bp",
+            "threshold",
+            "threshold_bp",
+        ):
+            raise ValueError(f"unknown setting {key}")
+        event[key] = value
+    if event["end"] <= event["start"]:
+        raise ValueError("the event must end after it starts")
+    STATE.save()
+    return event_line(event)
+
+
+def _admin_cancel_event(args):
+    event = _event_arg(args, "cancel-event ID")
+    if event["status"] != "open":
+        raise ValueError("that event is over already")
+    event["status"] = "cancelled"
+    STATE.save()
+    return f"cancelled #{event['id']} (nothing is paid)"
+
+
+def _admin_finish_event(args):
+    event = _event_arg(args, "finish-event ID")
+    finish_official_event(event)
+    STATE.save()
+    return f"ended #{event['id']} and paid its prizes"
+
+
+def _admin_championships(args):
+    return (
+        "\n".join(
+            champ_line(c)
+            for c in sorted(STATE.championships.values(), key=lambda c: c["id"])
+        )
+        or "no Championships"
+    )
+
+
+def _champ_arg(args, usage):
+    if not args or not args[0].isdigit() or int(args[0]) not in STATE.championships:
+        raise ValueError(f"usage: {usage} (championships lists the numbers)")
+    return STATE.championships[int(args[0])]
+
+
+def _admin_create_championship(args):
+    numbers = ("min_duels", "participation_bp", "finalist_bp", "winner_bp")
+    positional, options = split_options(args, numeric=numbers, times=("entry_open",))
+    if len(positional) < 3:
+        raise ValueError(
+            "usage: create-championship NAME ENTRY_CLOSE START [entry_open=WHEN] [min_duels=N] [participation_bp=N] [finalist_bp=N] [winner_bp=N]  (times UTC)"
+        )
+    name, close, start = positional[:3]
+    now = time.time()
+    opened = options.pop("entry_open", now)
+    champ = new_championship(
+        name, opened, parse_when(close, now), parse_when(start, now), **options
+    )
+    return f"created Championship #{champ['id']}: {champ_line(champ)}"
+
+
+def _admin_edit_championship(args):
+    champ = _champ_arg(
+        args,
+        "edit-championship ID [name=..] [entry_open=..] [entry_close=..] [start=..] [min_duels=N] [participation_bp=N] [finalist_bp=N] [winner_bp=N]",
+    )
+    _, options = split_options(
+        args[1:],
+        numeric=("min_duels", "participation_bp", "finalist_bp", "winner_bp"),
+        times=("entry_open", "entry_close", "start"),
+    )
+    if champ["status"] != "scheduled":
+        raise ValueError("only a Championship that has not started can be edited")
+    draft = dict(champ, **options)
+    if (
+        not draft["entry_open"] < draft["entry_close"] <= draft["start"]
+        or draft["start"] - draft["entry_open"] > 86400
+    ):
+        raise ValueError("entries must open, close and the start follow within one day")
+    champ.update(options)
+    STATE.save()
+    return champ_line(champ)
+
+
+def _admin_cancel_championship(args):
+    champ = _champ_arg(args, "cancel-championship ID")
+    if champ["status"] not in ("scheduled", "running"):
+        raise ValueError("that Championship is over already")
+    champ["status"] = "cancelled"
+    STATE.save()
+    return f"cancelled #{champ['id']}; nothing is paid"
+
+
+def _admin_championship_result(args):
+    champ = _champ_arg(args, "championship-result ID PLAYER")
+    player = _target(args[1:], "championship-result ID PLAYER")
+    if champ["status"] != "running" or not champ_set_winner(champ, player["player_id"]):
+        raise ValueError(f"{player['pname']} has no open match in that Championship")
+    return f"{player['pname']} goes through"
+
+
+ADMIN_OPS = {
+    "banlists": _admin_banlists,
+    "banlist": _admin_banlist,
+    "reload-banlists": _admin_reload_banlists,
+    "reports": _admin_reports,
+    "handle-report": _admin_handle_report,
+    "dismiss-report": _admin_dismiss_report,
+    "give-cards": _admin_give_cards,
+    "unlock-cards": _admin_unlock_cards,
+    "decks": _admin_decks,
+    "export-deck": _admin_export_deck,
+    "import-deck": _admin_import_deck,
+    "events": _admin_events,
+    "create-event": _admin_create_event,
+    "edit-event": _admin_edit_event,
+    "cancel-event": _admin_cancel_event,
+    "finish-event": _admin_finish_event,
+    "championships": _admin_championships,
+    "create-championship": _admin_create_championship,
+    "edit-championship": _admin_edit_championship,
+    "cancel-championship": _admin_cancel_championship,
+    "championship-result": _admin_championship_result,
+}
+FEATURE_ADMIN_OPS = {
+    "banlists": _admin_banlists,
+    "banlist": _admin_banlist,
+    "reload-banlists": _admin_reload_banlists,
+    "reports": _admin_reports,
+    "handle-report": _admin_handle_report,
+    "dismiss-report": _admin_dismiss_report,
+    "give-cards": _admin_give_cards,
+    "unlock-cards": _admin_unlock_cards,
+    "decks": _admin_decks,
+    "export-deck": _admin_export_deck,
+    "import-deck": _admin_import_deck,
+    "events": _admin_events,
+    "create-event": _admin_create_event,
+    "edit-event": _admin_edit_event,
+    "cancel-event": _admin_cancel_event,
+    "finish-event": _admin_finish_event,
+    "championships": _admin_championships,
+    "create-championship": _admin_create_championship,
+    "edit-championship": _admin_edit_championship,
+    "cancel-championship": _admin_cancel_championship,
+    "championship-result": _admin_championship_result,
+}
+FEATURE_OFFLINE_OPS = set(
+    FEATURE_ADMIN_OPS
+)  # they change saved data only (pushes need the live server)
+FEATURE_ADMIN_HELP = """  banlists / banlist [NAME|default]   the game's banlists; the one players log in with
+  reports [open|handled|dismissed|all]    player reports and bug reports
+  handle-report ID [NOTE...] / dismiss-report ID [NOTE...]
+  give-cards PLAYER CARD [COPIES]   gives a card; unlock-cards PLAYER   three of every card
+  decks PLAYER / export-deck PLAYER DECK [FILE.ydk] / import-deck PLAYER FILE.ydk|ydke://LINK [NAME...]
+  events / create-event KIND NAME START END [participation_bp=N] [threshold=N] [threshold_bp=N]
+  edit-event ID key=value... / cancel-event ID / finish-event ID     (kinds: gunslinger duelist-trial anniversary evolution ultimate)
+  championships / create-championship NAME ENTRY_CLOSE START [entry_open=..] [min_duels=N] [participation_bp=N] [finalist_bp=N] [winner_bp=N]
+  edit-championship ID key=value... / cancel-championship ID / championship-result ID PLAYER
+  (times are UTC: "2026-12-05 18:00", +2h, +3d, now)"""
+
+
+# ===========================================================================
+# Auto Duel (0x1798): pairing two players for an ordinary duel
+#
+# The client sends 0x1798 {event_id, join_id, match_type, level}, then waits and displays "Waiting for opponent."
+# The player can cancel with 0x17A2. The server must reply with 0x1799 immediately, or the client waits indefinitely.
+# When two compatible players are waiting, send each a 0x1978 match push containing the opponent's record and
+# duel data {duel_id, match_type}. Send the second push one second after its 0x1799 reply because the client
+# processes one message per step. Each player then selects a deck (0x1F4F with that duel_id); once both have
+# selected, create the duel and announce the duel server with 0x17D4, as for an NPC duel.
+# ===========================================================================
+
+SINGLE_MODE, MATCH_MODE, EITHER_MODE = 1, 3, 6  # the rule formats; Both (6) fits either
+MATCH_PUSH_DELAY = 1.0  # seconds between the first player's match push and the second's
+PVP_DECK_WAIT = 90  # seconds a player's 0x17D4 waits for the opponent's deck
+PVP_MATCH_KEEP = 3600  # seconds a match is remembered
+AUTO_WAITING = []  # players waiting for an Auto Duel, longest first
+PVP_MATCHES = {}  # duel_id -> {players, match_type, decks, native, made}
+
+
+def auto_fits(a, b):
+    """Whether two waiting players may duel: the same banlist and the same rule format (Both fits either)."""
+    return a["regulation"] == b["regulation"] and (
+        a["match_type"] == b["match_type"]
+        or EITHER_MODE in (a["match_type"], b["match_type"])
+    )
+
+
+def auto_cancel(player_id):
+    """A player stops waiting (Cancel, or they went away)."""
+    AUTO_WAITING[:] = [w for w in AUTO_WAITING if w["player_id"] != player_id]
+
+
+def auto_wait(player_id, match_type):
+    """Queues a player for an Auto Duel: None while they wait, else the match made with the first who fits."""
+    auto_cancel(player_id)
+    me = {
+        "player_id": player_id,
+        "match_type": match_type,
+        "regulation": login_regulation(),
+        "since": time.time(),
+    }
+    for at, other in enumerate(AUTO_WAITING):
+        if auto_fits(other, me):
+            del AUTO_WAITING[at]
+            return auto_pair(other, me)
+    AUTO_WAITING.append(me)
+    return None
+
+
+def auto_pair(first, second):
+    """A match between the player who waited (first) and the one who just asked (second)."""
+    now = time.time()
+    for old in [d for d, m in PVP_MATCHES.items() if now - m["made"] > PVP_MATCH_KEEP]:
+        del PVP_MATCHES[old]
+    if first["match_type"] == EITHER_MODE:
+        kind = (
+            SINGLE_MODE if second["match_type"] == EITHER_MODE else second["match_type"]
+        )
+    else:
+        kind = first["match_type"]
+    duel_id = next_ygo3_id("duel")
+    match = {
+        "duel_id": duel_id, "players": [first["player_id"], second["player_id"]], "match_type": kind,
+        "decks": {}, "native": None, "made": now,
+    }  # fmt: skip
+    PVP_MATCHES[duel_id] = match
+    return match
+
+
+def match_push(match, player_id):
+    """0x1978 to one player of a match: their opponent's record and the duel's rule."""
+    opponent_id = next(p for p in match["players"] if p != player_id)
+    rival = STATE.player(opponent_id)
+    session = STATE.online.get(player_id)
+    if rival is None or session is None or session.closed:
+        return False
+    session.npc_event_id = 2
+    session.npc_duel_id = match["duel_id"]
+    session.npc_native_duel_id = None
+    session.npc_id = None
+    versus = dict(
+        make_player_record(
+            rival, getattr(STATE.online.get(opponent_id), "country", None)
+        ),
+        name="vsPlayerData",
+    )
+    rule = dict(
+        match.get("rule", {}),
+        name="duelData",
+        duel_id=match["duel_id"],
+        match_type=match["match_type"],
+    )
+    return STATE.online_push(
+        player_id,
+        0x1978,
+        items=[MessageRecord(fields=versus), MessageRecord(fields=rule)],
+    )
+
+
+async def _delayed_match_push(match, player_id):
+    await asyncio.sleep(MATCH_PUSH_DELAY)
+    match_push(match, player_id)
+
+
+def pvp_store_deck(match, player_id, deck):
+    """Keeps a player's deck for their match; with both decks in, creates the duel. False when that fails."""
+    match["decks"][player_id] = {
+        "main": deck.main,
+        "extra": deck.extra,
+        "side": deck.side,
+    }
+    if len(match["decks"]) < 2 or match["native"] is not None:
+        return True
+    first, second = match["players"]
+    manager = FRONT_MATCHMAKER.duel_manager if FRONT_MATCHMAKER else DUEL_MANAGER
+    if manager is None:
+        log.error("[Auto Duel] There is no duel manager: the engine is not loaded")
+        return False
+    try:
+        options = {}
+        lp = match.get("rule", {}).get("lp_start", 0)
+        if 100 <= lp <= 99999:
+            options["starting_lp"] = lp
+        match["native"] = manager.create_duel(
+            player1_id=first,
+            player2_id=second,
+            deck1=match["decks"][first],
+            deck2=match["decks"][second],
+            **options,
+        )
+    except Exception:
+        log.exception(
+            "[Auto Duel] The duel of players %s and %s could not be created",
+            first,
+            second,
+        )
+        return False
+    for pid in match["players"]:
+        session = STATE.online.get(pid)
+        if session is not None:
+            session.npc_native_duel_id = match["native"]
+    return True
+
+
+async def pvp_wait_native(match, session):
+    """Waits (up to PVP_DECK_WAIT) for the match's duel to exist, i.e. for the opponent's deck; its id or None."""
+    for _ in range(int(PVP_DECK_WAIT / 0.25)):
+        if match["native"] or session.closed:
+            break
+        await asyncio.sleep(0.25)
+    return match["native"]
+
+
+# ===========================================================================
+# Hosted duels (Create Duel): a player hosts, others challenge
+#
+# Create Duel sends 0x17AC with the duel settings (an item containing `status` but no `cpu_id`). The server replies
+# with 0x17AD {duel_id}, and the host waits. The host then appears in player search with duel_status 1 (the Duel button).
+# A challenger's 0x17B6 {duel_id, password} receives 0x17B7 and is forwarded to the host as 0x17B6 {duel_id} plus
+# the playerInfo item. The host's 0x17CA {duel_id, answer} (2 = accept) receives 0x17CB and is forwarded to the
+# challenger as 0x17CA. On acceptance, both players receive the 0x1978 match push and proceed as in an Auto Duel
+# (deck selection followed by 0x17D4).
+
+HOSTING, DUELLING = 1, 3  # a search entry's duel_status
+BUSY, NO_DUEL, WRONG_PASSWORD, REFUSED = 3000, 3001, 4006, 201  # 0x17B8's error codes
+ACCEPT = 2
+FRIENDS_ONLY, TEAM_ONLY = 2, 3  # Create Duel's Opponent's Limits (party)
+HOST_SETTINGS = (
+    "match_type", "regulation_id", "watch", "party", "level", "lang_mask", "surrender", "lp_start", "time_turn",
+    "time_total",
+)  # fmt: skip
+HOSTS = {}  # duel_id -> {player_id, settings, password, offer}
+
+
+def duel_manager():
+    return FRONT_MATCHMAKER.duel_manager if FRONT_MATCHMAKER else DUEL_MANAGER
+
+
+def host_of(player_id):
+    """(duel_id, host) of the duel a player hosts, or None."""
+    return next(((d, h) for d, h in HOSTS.items() if h["player_id"] == player_id), None)
+
+
+def in_match(player_id):
+    """The duel_id of the duel between players that a player is in (its engine duel exists), or None."""
+    manager = duel_manager()
+    for duel_id, match in PVP_MATCHES.items():
+        if match["native"] and player_id in match["players"]:
+            if manager is None or manager.find_duel_for_player(player_id):
+                return duel_id
+    return None
+
+
+def host_register(player_id, rule):
+    """A player's hosted duel (replacing any they had); its duel_id."""
+    for old in [d for d, h in HOSTS.items() if h["player_id"] == player_id]:
+        del HOSTS[old]
+    duel_id = next_ygo3_id("duel")
+    settings = {k: as_int(rule.get(k)) for k in HOST_SETTINGS if k in rule}
+    settings.setdefault("match_type", SINGLE_MODE)
+    password = rule.get("password")
+    HOSTS[duel_id] = {
+        "player_id": player_id, "settings": settings, "offer": None,
+        "password": password if isinstance(password, str) else "",
+    }  # fmt: skip
+    return duel_id
+
+
+def host_withdraw(duel_id):
+    """A challenger's offer is gone: the host's offer dialog closes (0x17C0) and it waits again."""
+    host = HOSTS.get(duel_id)
+    if host is None:
+        return
+    host["offer"] = None
+    STATE.online_push(host["player_id"], 0x17C0, {"duel_id": duel_id})
+
+
+def host_left(player_id):
+    """A player went away: their hosted duel ends and an offer of theirs is withdrawn."""
+    for duel_id in [d for d, h in HOSTS.items() if h["player_id"] == player_id]:
+        del HOSTS[duel_id]
+    for duel_id, host in list(HOSTS.items()):
+        if host["offer"] == player_id:
+            host_withdraw(duel_id)
+
+
+def duel_fields(player_id, entry):
+    """A search entry with the player's duel: a hosted duel's settings, or the duel they play."""
+    found = host_of(player_id)
+    if found is not None:
+        duel_id, host = found
+        for key in HOST_SETTINGS:
+            entry["duel_" + key] = host["settings"].get(key, 0)
+        entry.update(
+            duel_status=HOSTING,
+            duel_id=duel_id,
+            duel_password_flag=int(bool(host["password"])),
+        )
+        return entry
+    duel_id = in_match(player_id)
+    if duel_id is not None:
+        match = PVP_MATCHES[duel_id]
+        entry.update(
+            duel_status=DUELLING, duel_id=duel_id, duel_watch=int(match.get("watchable", 1)),
+            duel_match_type=match["match_type"],
+        )  # fmt: skip
+    return entry
+
+
+def duel_status_fits(player_id, flags):
+    """The search's status filter (0x200 hosting Single, 0x400 hosting Match, 0x800 hosting, 0x1000 duelling)."""
+    found = host_of(player_id)
+    kind = found[1]["settings"].get("match_type", SINGLE_MODE) if found else None
+    return bool(
+        (flags & 0x1000 and in_match(player_id) is not None)
+        or (flags & 0x800 and found)
+        or (flags & 0x200 and found and kind != MATCH_MODE)
+        or (flags & 0x400 and found and kind != SINGLE_MODE)
+    )
+
+
+def host_challenge(session, fields):
+    """0x17B6 from a challenger: (reply id, reply fields)."""
+    me = session.player()
+    duel_id = as_int(fields.get("duel_id"))
+    host = HOSTS.get(duel_id)
+    if me is None or host is None or host["player_id"] == me["player_id"]:
+        return 0x17B8, {"error_code": NO_DUEL}
+    party = host["settings"].get("party")
+    host_id = host["player_id"]
+    if party == FRIENDS_ONLY and me["player_id"] not in session.friend_set(host_id):
+        return 0x17B8, {"error_code": REFUSED}
+    if party == TEAM_ONLY:
+        team = STATE.player_teams.get(host_id)
+        if team is None or STATE.player_teams.get(me["player_id"]) != team:
+            return 0x17B8, {"error_code": REFUSED}
+    if host["password"] != str(fields.get("password") or ""):
+        return 0x17B8, {"error_code": WRONG_PASSWORD}
+    if host["offer"] not in (None, me["player_id"]):
+        return 0x17B8, {"error_code": BUSY}
+    host["offer"] = me["player_id"]
+    record = dict(make_player_record(me, session.country), name="playerInfo")
+    STATE.online_push(
+        host_id, 0x17B6, {"duel_id": duel_id}, [MessageRecord(fields=record)]
+    )
+    return 0x17B7, {}
+
+
+def host_answer(session, fields):
+    """0x17CA from the host: tells the challenger and, on accept, starts the match. Always answers 0x17CB."""
+    duel_id = as_int(fields.get("duel_id"))
+    host = HOSTS.get(duel_id)
+    if (
+        host is None
+        or host["player_id"] != session.selected_player
+        or host["offer"] is None
+    ):
+        return
+    challenger = host["offer"]
+    host["offer"] = None
+    accepted = as_int(fields.get("answer")) == ACCEPT
+    STATE.online_push(
+        challenger, 0x17CA, {"duel_id": duel_id, "answer": ACCEPT if accepted else 1}
+    )
+    if not accepted:
+        return
+    del HOSTS[duel_id]
+    settings = host["settings"]
+    rule = {
+        k: settings[k]
+        for k in ("lp_start", "regulation_id", "surrender")
+        if k in settings
+    }
+    match = {
+        "duel_id": duel_id, "players": [host["player_id"], challenger], "match_type": settings.get("match_type", SINGLE_MODE),
+        "decks": {}, "native": None, "made": time.time(), "rule": rule, "watchable": settings.get("watch", 1) == 1,
+    }  # fmt: skip
+    PVP_MATCHES[duel_id] = match
+    for pid in (challenger, host["player_id"]):
+        asyncio.create_task(_delayed_match_push(match, pid))
 
 
 # --- Operations (the control port and `--admin`) ------------------------------
@@ -13675,6 +17404,1709 @@ def _admin_restore_backup(args):
     return f"restored {source.name}; start the server again"
 
 
+# ===========================================================================
+# Audit log, live settings, titles, deck recipes and the leaderboard
+#
+# `audit`, `settings`/`set`/`reset`, `title` and `grant-title`,
+# `recipes`, and the leaderboard page. What differs here: this server has one shared account, so recipes are paid
+# from that account's BP and titles are owned per player through the player's pbin bits.
+# ===========================================================================
+
+import html as _html
+
+# --- Admin audit log --------------------------------------------------------
+# Every operation that changes state is appended to data/ygo3_audit.jsonl with its timestamp, arguments and reply.
+# Once the file reaches AUDIT_MAX_BYTES, it is rotated to ygo3_audit.jsonl.1 to keep its size bounded.
+
+AUDIT_FILE = DATA_DIR / "ygo3_audit.jsonl"
+AUDIT_MAX_BYTES = 4 * 1024 * 1024
+AUDIT_ARG_MAX = 200
+AUDIT_SHOW_MAX = 200
+AUDIT_READ_ONLY_OPS = {
+    "ping", "players", "codes", "mutes", "backups", "banlists", "reports", "decks",
+    "events", "championships", "audit", "settings", "titles", "replays", "duel-logs", "inspect-dlog", "records", "dlog-folder",
+}  # fmt: skip
+
+
+def audit_record(op, args, ok, message, source="control port"):
+    """Appends one line to the audit log. A failure to write is logged and never stops the operation."""
+    if op in AUDIT_READ_ONLY_OPS:
+        return
+    entry = {
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "op": op,
+        "args": [str(arg)[:AUDIT_ARG_MAX] for arg in list(args)[:12]],
+        "ok": bool(ok),
+        "result": str(message)[:300],
+        "source": source,
+    }
+    try:
+        AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if AUDIT_FILE.exists() and AUDIT_FILE.stat().st_size > AUDIT_MAX_BYTES:
+            AUDIT_FILE.replace(AUDIT_FILE.with_name(AUDIT_FILE.name + ".1"))
+        with AUDIT_FILE.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        log.warning("[Audit] Could not write the audit log: %s", exc)
+
+
+def audit_entries():
+    """Every readable audit entry, oldest first (the turned-over file, then the current one)."""
+    entries = []
+    for path in (AUDIT_FILE.with_name(AUDIT_FILE.name + ".1"), AUDIT_FILE):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries
+
+
+def _admin_audit(args):
+    count, wanted = 20, None
+    for arg in args:
+        if arg.isdigit():
+            count = max(1, min(AUDIT_SHOW_MAX, int(arg)))
+        else:
+            wanted = arg.lower()
+    entries = audit_entries()
+    if wanted:
+        entries = [e for e in entries if str(e.get("op", "")).lower() == wanted]
+    entries = entries[-count:]
+    if not entries:
+        return "the audit log has no matching entries"
+    lines = []
+    for e in entries:
+        arguments = " ".join(map(str, e.get("args", [])))
+        status = "ok" if e.get("ok") else "REFUSED"
+        lines.append(
+            f"{e.get('time', '?')} UTC  {e.get('op', '?')} {arguments}".rstrip()
+            + f"  [{status}, {e.get('source', '?')}]  {str(e.get('result', ''))[:100]}"
+        )
+    return "\n".join(lines)
+
+
+# --- Live settings ----------------------------------------------------------
+# Prices and limits that the host can change while the server is running. Each value is read when used,
+# so changes take effect on the next relevant game request. Only overrides are stored in data/ygo3_settings.json.
+
+DUEL_LOGS = 1  # 1 keeps a log of every duel the game can replay (see the in-game duel logs below)
+DUEL_LOG_INSTALL = 1  # 1 also copies each new duel log into the game's own folder on this computer (setting duel-log-install)
+NPC_EXPERIENCE = 1  # 1 counts an NPC duel's experience, which unlocks its higher levels (setting npc-experience)
+DLOG_KEEP = 300  # duel logs kept; the oldest go first
+RECIPE_COST = 500  # BP for a deck recipe (a guess of the price of a structure deck)
+RECIPE_NAME_MAX = 30
+LIVE_SETTINGS_FILE = DATA_DIR / "ygo3_settings.json"
+LIVE_SETTINGS = {
+    # name: (module constant, lowest, highest, what it is)
+    "pack-cost": ("PACK_COST", 1, 100000, "BP a booster pack costs"),
+    "deck-cost": ("DECK_COST", 1, 1000000, "BP a structure deck costs"),
+    "trade-cards": ("EXCHANGE_COST", 1, 100, "of the player's own cards a Trade Card swap takes"),
+    "rental-cards": ("RENTAL_CARDS", 1, 10, "cards in the shop's rental"),
+    "rental-bp": ("RENTAL_BP", 0, 1000000, "BP the shop's rental costs"),
+    "rental-days": ("SHOP_RENTAL_DAYS", 1, 14, "days the shop's rental lasts"),
+    "report-limit": ("REPORT_LIMIT", 0, 100, "player reports allowed per player and hour (0 turns them off)"),
+    "recipe-cost": ("RECIPE_COST", 0, 1000000, "BP a deck recipe costs (the `recipes` chat command)"),
+    "npc-experience": ("NPC_EXPERIENCE", 0, 1, "1 counts experience from NPC duels, which unlocks their higher levels (their wins and losses are always counted)"),
+    "duel-log-install": ("DUEL_LOG_INSTALL", 0, 1, "1 copies each new duel log into the game folder on this computer, where Latest Duel Logs lists it"),
+    "duel-logs": ("DUEL_LOGS", 0, 1, "1 keeps a log of every duel for the game's own replay, 0 stops keeping them"),
+    "duel-log-keep": ("DLOG_KEEP", 10, 5000, "duel logs kept on disk (the oldest go first)"),
+}  # fmt: skip
+LIVE_DEFAULTS = {name: globals()[spec[0]] for name, spec in LIVE_SETTINGS.items()}
+
+
+def live_value(name):
+    return globals()[LIVE_SETTINGS[name][0]]
+
+
+def live_apply(name, value):
+    constant = LIVE_SETTINGS[name][0]
+    globals()[constant] = value
+
+
+def save_live_settings():
+    changed = {
+        name: live_value(name)
+        for name in LIVE_SETTINGS
+        if live_value(name) != LIVE_DEFAULTS[name]
+    }
+    LIVE_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = LIVE_SETTINGS_FILE.with_name(LIVE_SETTINGS_FILE.name + ".tmp")
+    temporary.write_text(json.dumps(changed, indent=2), encoding="utf-8")
+    temporary.replace(LIVE_SETTINGS_FILE)
+
+
+def load_live_settings():
+    """Applies the saved settings at start-up; a value that is no longer valid is skipped with a warning."""
+    try:
+        saved = json.loads(LIVE_SETTINGS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        log.warning("[Settings] %s could not be read: %s", LIVE_SETTINGS_FILE.name, exc)
+        return
+    if not isinstance(saved, dict):
+        return
+    for name, value in saved.items():
+        spec = LIVE_SETTINGS.get(name)
+        if spec is None or isinstance(value, bool) or not isinstance(value, int):
+            log.warning("[Settings] Ignored saved setting %r", name)
+        elif not spec[1] <= value <= spec[2]:
+            log.warning(
+                "[Settings] Ignored %s=%s: outside %d-%d", name, value, spec[1], spec[2]
+            )
+        else:
+            live_apply(name, value)
+            log.info("[Settings] %s = %s", name, value)
+
+
+def _setting_name(text):
+    name = text.strip().lower().replace("_", "-")
+    if name not in LIVE_SETTINGS:
+        raise ValueError(f"no setting {text!r}; try: settings")
+    return name
+
+
+def _admin_settings(args):
+    lines = []
+    for name, (_, low, high, what) in LIVE_SETTINGS.items():
+        value, default = live_value(name), LIVE_DEFAULTS[name]
+        note = "" if value == default else f"  (default {default})"
+        lines.append(f"{name} = {value}{note}   {what} [{low}-{high}]")
+    return "\n".join(lines)
+
+
+def _admin_set(args):
+    if len(args) != 2:
+        raise ValueError("usage: set NAME VALUE   (settings lists the names)")
+    name = _setting_name(args[0])
+    _, low, high, _what = LIVE_SETTINGS[name]
+    if not args[1].lstrip("-").isdigit():
+        raise ValueError(f"{name} takes a whole number from {low} to {high}")
+    value = int(args[1])
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be from {low} to {high}")
+    before = live_value(name)
+    live_apply(name, value)
+    try:
+        save_live_settings()
+    except OSError as exc:
+        live_apply(name, before)
+        raise ValueError(f"the change was not saved: {exc}")
+    return f"{name} = {value} (was {before})"
+
+
+def _admin_reset(args):
+    if len(args) != 1:
+        raise ValueError("usage: reset NAME|all")
+    names = (
+        list(LIVE_SETTINGS) if args[0].lower() == "all" else [_setting_name(args[0])]
+    )
+    before = {name: live_value(name) for name in names}
+    for name in names:
+        live_apply(name, LIVE_DEFAULTS[name])
+    try:
+        save_live_settings()
+    except OSError as exc:
+        for name, value in before.items():
+            live_apply(name, value)
+        raise ValueError(f"the change was not saved: {exc}")
+    return "reset " + ", ".join(f"{n} = {LIVE_DEFAULTS[n]}" for n in names)
+
+
+# --- Titles -------------------------------------------------------------------
+# Item catalogue kind 10 in data/extra/yo3pbininfo.bin contains the titles. Avatar Settings lists the titles
+# a player owns, and the player's selected title is stored in the `title` field. Sub-values 1 and 2 are free;
+# other titles are tracked in the player's pbin bits and can be granted with `grant-title`.
+
+TITLE_KIND = 10
+
+
+def game_titles():
+    """{title id: (sub, name text id)} of this game; empty until the game data is loaded."""
+    return getattr(GAME, "titles", None) or {}
+
+
+def title_name(title_id):
+    entry = game_titles().get(int(title_id or 0))
+    if entry is None:
+        return ""
+    return GAME.texts.get(entry[1], "") or f"Title {title_id}"
+
+
+def owned_title_ids(player):
+    bits = player_pbin(player)
+    owned = []
+    for title_id, (sub, _name_id) in sorted(game_titles().items()):
+        free = sub in (1, 2)
+        has_bit = 0 <= title_id < 4096 and bits[title_id >> 3] & (1 << (title_id & 7))
+        if free or has_bit:
+            owned.append(title_id)
+    return owned
+
+
+def find_title(text, among=None):
+    """The title id a text names (an id or part of a name; * stands for any text). ValueError when not exactly one."""
+    text = text.strip()
+    titles = game_titles()
+    pool = list(titles) if among is None else list(among)
+    if text.isdigit():
+        if int(text) in pool:
+            return int(text)
+        raise ValueError(f"no title with id {text}")
+    exact = [t for t in pool if title_name(t).casefold() == text.casefold()]
+    if len(exact) == 1:
+        return exact[0]
+    found = [t for t in pool if title_name(t) and star_match(title_name(t), text)]
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        raise ValueError(f'no title called "{text}"')
+    raise ValueError(
+        "several titles match: " + ", ".join(f"{t} {title_name(t)}" for t in found[:8])
+    )
+
+
+def chat_title(player, arg):
+    if not game_titles():
+        return ["This game's data has no titles."]
+    arg = arg.strip()
+    owned = owned_title_ids(player)
+    wearing = int(player.get("title", 0) or 0)
+    if not arg:
+        head = f"Wearing: {title_name(wearing) or 'none'}. Your titles ({len(owned)}): "
+        lines = wrap_lines(head, [f"{t} {title_name(t)}" for t in owned])
+        lines.append("title ID or NAME wears one; title clear takes it off.")
+        return lines
+    if arg.lower() in ("clear", "none", "off", "0"):
+        player["title"] = 0
+        STATE.save()
+        return ["You wear no title now. It shows from your next login."]
+    try:
+        chosen = find_title(arg, among=owned)
+    except ValueError as exc:
+        return [str(exc) + " (title lists the ones you own)"]
+    player["title"] = chosen
+    STATE.save()
+    return [f"You wear {title_name(chosen)} now. It shows from your next login."]
+
+
+def _admin_titles(args):
+    ensure_game()
+    if args:
+        player = _target(args, "titles [PLAYER]")
+        owned = owned_title_ids(player)
+        wearing = int(player.get("title", 0) or 0)
+        head = f"{player['pname']} wears {title_name(wearing) or 'no title'}; owns {len(owned)}:"
+        return "\n".join([head] + [f"  {t}\t{title_name(t)}" for t in owned])
+    rows = [
+        f"{t}\t{title_name(t)}" + ("\t(free)" if sub in (1, 2) else "")
+        for t, (sub, _n) in sorted(game_titles().items())
+    ]
+    return "\n".join(rows) if rows else "this game's data has no titles"
+
+
+def _admin_grant_title(args):
+    ensure_game()
+    if len(args) < 2:
+        raise ValueError("usage: grant-title PLAYER TITLE_ID|NAME...")
+    player = _target(args, "grant-title PLAYER TITLE")
+    title_id = find_title(" ".join(args[1:]))
+    if title_id in owned_title_ids(player):
+        return f"{player['pname']} already owns {title_name(title_id)}"
+    owned_items = player.setdefault("pbin_items", [])
+    owned_items.append(title_id)
+    try:
+        STATE.save()
+    except Exception as exc:
+        owned_items.remove(title_id)
+        raise ValueError(f"the change was not saved: {exc}")
+    STATE.online_push(
+        player["player_id"],
+        0x2455,
+        items=[
+            chat_note(
+                f"The host gave you the title {title_name(title_id)}. Pick it in Avatar Settings or with: title {title_id}"
+            )
+        ],
+    )
+    return f"gave {title_name(title_id)} to {player['pname']}"
+
+
+def _admin_revoke_title(args):
+    ensure_game()
+    if len(args) < 2:
+        raise ValueError("usage: revoke-title PLAYER TITLE_ID|NAME...")
+    player = _target(args, "revoke-title PLAYER TITLE")
+    title_id = find_title(" ".join(args[1:]))
+    owned_items = player.get("pbin_items", [])
+    if title_id not in owned_items:
+        raise ValueError(
+            f"{player['pname']} does not own {title_name(title_id)} through a grant (free titles stay)"
+        )
+    owned_items.remove(title_id)
+    if int(player.get("title", 0) or 0) == title_id:
+        player["title"] = 0
+    STATE.save()
+    return f"took {title_name(title_id)} from {player['pname']}"
+
+
+# --- Deck recipes (`recipes`) -------------------------------------------------
+# The NPC decks that Select Deck cannot give a player (every NPC but the nine official decks) are sold for BP with
+# the cards they need. A recipe is the deck in the player's list; only the cards the player lacks are added.
+
+
+def recipe_catalog():
+    """[(npc id, name, character, PresetDeck)] of the decks `recipes` sells."""
+
+    def build():
+        taken = {npc_id for npc_id, _ in OFFICIAL_DECKS}
+        found = []
+        for npc_id in range(120, 195):
+            if npc_id in taken:
+                continue
+            deck = GAME.find_npc_deck(npc_id, exact=True)
+            if deck is None or not deck.main:
+                continue
+            who = str(GAME.texts.get(0x5208 + 2 * ((npc_id - 120) // 3), "") or "")
+            what = str(GAME.texts.get(NPC_DECK_TITLE + 2 * npc_id, "") or "")
+            name = (
+                f"{who} - {what}"
+                if who and what
+                else (who or what or f"NPC deck {npc_id}")
+            )
+            found.append((npc_id, name[:RECIPE_NAME_MAX], who or "Other", deck))
+        return found
+
+    return _cache("recipes", build)
+
+
+def _recipe_matches(catalog, query):
+    found = [c for c in catalog if star_match(c[1], query) or star_match(c[2], query)]
+    exact = [c for c in catalog if c[1].casefold() == query.casefold()]
+    return exact if len(exact) == 1 else found
+
+
+def _recipe_missing(player, preset):
+    """{row: copies} the deck needs beyond what the player can put in a deck now."""
+    needs = Counter(row for row in preset.cards() if row in GAME.cards)
+    held = held_counts(player)
+    return {
+        row: n - held.get(row, 0) for row, n in needs.items() if n > held.get(row, 0)
+    }
+
+
+def chat_recipes(player, arg):
+    """`recipes` lists the characters, `recipes NAME` shows what a deck would cost you, `recipes buy NAME` buys it."""
+    catalog = recipe_catalog()
+    if not catalog:
+        return ["This server has no deck recipes to sell."]
+    arg = arg.strip()
+    words = arg.split(None, 1)
+    buying = bool(words) and words[0].lower() == "buy"
+    query = words[1].strip() if buying and len(words) > 1 else ("" if buying else arg)
+    if not query:
+        if buying:
+            return ["Say which one: recipes buy NAME."]
+        by_who = {}
+        for _id, _name, who, _deck in catalog:
+            by_who[who] = by_who.get(who, 0) + 1
+        return wrap_lines(
+            f"Deck recipes, {RECIPE_COST} BP each (recipes NAME shows one, recipes buy NAME buys it): ",
+            [f"{who} ({n})" for who, n in by_who.items()],
+        )
+    found = _recipe_matches(catalog, query)
+    if not found:
+        return [f'No recipe matches "{query}". recipes lists the characters.']
+    if len(found) > 1:
+        return wrap_lines(
+            f"{len(found)} recipes match, name one: ", [c[1] for c in found[:12]]
+        ) + ([f"...and {len(found) - 12} more."] if len(found) > 12 else [])
+    npc_id, name, _who, preset = found[0]
+    account = account_of(player)
+    if account is None:
+        return ["Your account was not found."]
+    decks = player.setdefault("decks", [])
+    bought = player.setdefault("recipes", [])
+    have_deck = any(d.deck_name == name for d in decks)
+    if npc_id in bought and have_deck:
+        return [f'You already have "{name}" in your deck list.']
+    free_again = (
+        npc_id in bought
+    )  # bought before and the deck was deleted since: no second charge
+    cost = 0 if free_again else RECIPE_COST
+    missing = _recipe_missing(player, preset)
+    if not buying:
+        return [
+            f'"{name}": {len(preset.main)} main, {len(preset.extra)} extra, {len(preset.side)} side. '
+            f"It would add {sum(missing.values())} cards you lack for {cost} BP (you have {account.duel_points}). "
+            f"recipes buy {name} buys it."
+        ]
+    if len(decks) >= MAX_DECKS:
+        return [
+            f"Your deck list is full ({MAX_DECKS}). Delete a deck in Edit Deck first."
+        ]
+    if account.duel_points < cost:
+        return [f'"{name}" costs {cost} BP and you have {account.duel_points}.']
+    snapshot = (
+        account.duel_points,
+        dict(player.get("cards", {})),
+        list(decks),
+        list(bought),
+    )
+    account.duel_points -= cost
+    player_cards = player.setdefault("cards", {})
+    for row, count in missing.items():
+        player_cards[row] = player_cards.get(row, 0) + count
+    deck_id = max([1000, *(d.deck_id for d in decks)]) + 1
+    decks.append(preset_as_deck(preset, deck_id, name))
+    if npc_id not in bought:
+        bought.append(npc_id)
+    try:
+        STATE.save()
+    except Exception:
+        log.exception("[Recipes] Could not save the purchase of %s", name)
+        account.duel_points = snapshot[0]
+        player["cards"] = snapshot[1]
+        decks[:] = snapshot[2]
+        bought[:] = snapshot[3]
+        return ["The purchase could not be saved. Nothing was taken."]
+    session = STATE.online.get(player["player_id"])
+    if session is not None and not session.closed and missing:
+        try:
+            asyncio.get_running_loop().create_task(session.send_collection())
+        except RuntimeError:
+            pass
+    paid = f"{cost} BP" if cost else "nothing"
+    return [
+        f'You got "{name}" for {paid}: {sum(missing.values())} cards added, the deck is in your deck list. '
+        f"{account.duel_points} BP left."
+    ]
+
+
+# --- Leaderboard ----------------------------------------------------------------
+# Results are ordered by wins, then win rate, then fewest losses; tied records share a rank. The JSON endpoint is
+# /api/features/leaderboard, with a plain page at /web/leaderboard (?country=GB filters by country).
+
+
+def leaderboard_rows(limit=100, country=None):
+    rows = []
+    for account in STATE.accounts.values():
+        for player in account.players:
+            wins = max(0, int(player.get("n_win", 0) or 0))
+            losses = max(0, int(player.get("n_lose", 0) or 0))
+            draws = max(0, int(player.get("n_draw", 0) or 0))
+            played = wins + losses + draws
+            flag = str(player.get("flag") or player.get("country") or "")
+            if played == 0 or (country and flag.upper() != country.upper()):
+                continue
+            rows.append(
+                {
+                    "name": str(player.get("pname", "?")),
+                    "title": title_name(player.get("title", 0)),
+                    "country": flag,
+                    "wins": wins,
+                    "losses": losses,
+                    "draws": draws,
+                    "win_rate": round(wins / played, 4),
+                }
+            )
+    rows.sort(
+        key=lambda r: (-r["wins"], -r["win_rate"], r["losses"], r["name"].lower())
+    )
+    rank, previous = 0, None
+    for position, row in enumerate(rows, 1):
+        key = (row["wins"], row["win_rate"], row["losses"])
+        if key != previous:
+            rank, previous = position, key
+        row["rank"] = rank
+    return rows[: max(1, min(1000, int(limit)))]
+
+
+def leaderboard_page(country=None):
+    rows = leaderboard_rows(100, country)
+    body = (
+        "".join(
+            f"<tr><td>{r['rank']}</td><td>{_html.escape(r['name'])}</td><td>{_html.escape(r['title'])}</td>"
+            f"<td>{_html.escape(r['country'])}</td><td>{r['wins']}</td><td>{r['losses']}</td><td>{r['draws']}</td>"
+            f"<td>{r['win_rate'] * 100:.1f}%</td></tr>"
+            for r in rows
+        )
+        or '<tr><td colspan="8">No duels have been played yet.</td></tr>'
+    )
+    heading = "Leaderboard" + (f" ({_html.escape(country.upper())})" if country else "")
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>'
+        + heading
+        + "</title>"
+        "<style>body{font-family:sans-serif;margin:2em;background:#10131a;color:#e6e9ef}"
+        "table{border-collapse:collapse}th,td{padding:.35em .9em;border-bottom:1px solid #2a3040;text-align:left}"
+        "th{color:#8ea0c0}</style></head><body><h1>"
+        + heading
+        + "</h1><table><tr><th>#</th><th>Player</th>"
+        "<th>Title</th><th>Flag</th><th>Wins</th><th>Losses</th><th>Draws</th><th>Win rate</th></tr>"
+        + body
+        + "</table></body></html>"
+    ).encode("utf-8")
+
+
+# --- Duel replays ---------------------------------------------------------------
+# The server records engine events for each duel in STATE.duel_records (up to 500 duels, with 3,000 events each).
+# replay_steps() turns those events into a narrated sequence of draws, summons, chains, attacks and damage,
+# including both players' Life Points after each step. /web/replay/ID provides play, pause, step and speed controls;
+# the `replays` and `replay ID` chat commands find replays, while the `replays` and `export-replay` operations
+# list and export them. Card names are looked up in cards.cdb by passcode.
+
+REPLAY_START_LP = 8000
+REPLAY_EVENT_CAP = (
+    3000  # the recording stops here (see _pump), so a very long duel is cut short
+)
+REPLAY_PHASES = {
+    0x01: "Draw Phase", 0x02: "Standby Phase", 0x04: "Main Phase 1", 0x08: "Battle Phase",
+    0x10: "Battle Step", 0x20: "Damage Step", 0x40: "Damage Calculation", 0x80: "Battle Phase",
+    0x100: "Main Phase 2", 0x200: "End Phase",
+}  # fmt: skip
+REPLAY_LOCATIONS = {
+    LOC_DECK: "the Deck", LOC_HAND: "the hand", LOC_MZONE: "the Monster Zone", LOC_SZONE: "the Spell/Trap Zone",
+    LOC_GRAVE: "the Graveyard", LOC_REMOVED: "the banished zone", LOC_EXTRA: "the Extra Deck",
+}  # fmt: skip
+REPLAY_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_REPLAY_NAMES = {}
+
+
+def replay_card_name(code):
+    """A card's name from its passcode (cards.cdb); 'a card' for the unknown 0 of a face-down card."""
+    code = int(code or 0)
+    if not code:
+        return "a card"
+    if code not in _REPLAY_NAMES:
+        name = ""
+        database = getattr(DUEL_ENGINE, "database", None)
+        if database is not None:
+            try:
+                with database.lock:
+                    row = database.connection.execute(
+                        "SELECT name FROM texts WHERE id = ?", (code,)
+                    ).fetchone()
+                name = str(row[0] or "") if row else ""
+            except Exception:
+                name = ""
+        _REPLAY_NAMES[code] = name or f"card #{code}"
+    return _REPLAY_NAMES[code]
+
+
+def _replay_msg(*names):
+    return {MSG[name] for name in names if name in MSG}
+
+
+def replay_steps(record):
+    """Narrates a duel record: {players, start_lp, turns, truncated, steps: [{t, k, turn, lp0, lp1}]}.
+
+    Which engine side is player 1 is not stored, so the WIN event (when the duel has one) settles it against
+    the record's winner; without one the first side is player 1."""
+    events = [e for e in (record.get("events") or []) if isinstance(e, dict)]
+    names = [
+        _resolve_replay_player_name(record, 1) or "Player 1",
+        _resolve_replay_player_name(record, 2) or "Player 2",
+    ]
+    win = next((e for e in events if e.get("type") in _replay_msg("WIN")), None)
+    winner = record.get("winner_id")
+    if win is not None and win.get("player") in (0, 1) and winner is not None:
+        wanted = (
+            0
+            if winner == record.get("player_1_id")
+            else 1 if winner == record.get("player_2_id") else None
+        )
+        if wanted is not None and win["player"] != wanted:
+            names.reverse()
+    lp = [REPLAY_START_LP, REPLAY_START_LP]
+    turn = 0
+    board = {}
+    steps = []
+
+    def side(index):
+        return names[index] if index in (0, 1) else "Someone"
+
+    def at(place):
+        if not isinstance(place, dict):
+            return 0
+        return board.get(
+            (place.get("controller"), place.get("location"), place.get("sequence")), 0
+        )
+
+    def add(kind, text):
+        steps.append({"t": text, "k": kind, "turn": turn, "lp0": lp[0], "lp1": lp[1]})
+
+    def lose(index, amount):
+        if index in (0, 1):
+            lp[index] = max(0, lp[index] - int(amount))
+
+    T = {name: MSG.get(name) for name in (
+        "NEW_TURN", "NEW_PHASE", "DRAW", "MOVE", "SUMMONING", "SPSUMMONING", "FLIPSUMMONING", "SET", "CHAINING",
+        "ATTACK", "BATTLE", "DAMAGE", "RECOVER", "PAY_LPCOST", "LPUPDATE", "WIN", "POS_CHANGE",
+    )}  # fmt: skip
+    for event in events:
+        kind = event.get("type")
+        if kind == T["NEW_TURN"]:
+            turn += 1
+            add("turn", f"Turn {turn}: {side(event.get('player'))}")
+        elif kind == T["NEW_PHASE"]:
+            phase = REPLAY_PHASES.get(event.get("phase"))
+            if phase:
+                add("phase", phase)
+        elif kind == T["DRAW"]:
+            cards = [
+                replay_card_name(c.get("code"))
+                for c in event.get("drawn") or []
+                if isinstance(c, dict)
+            ]
+            if cards:
+                add("draw", f"{side(event.get('player'))} draws {', '.join(cards)}")
+        elif kind in (T["SUMMONING"], T["SPSUMMONING"], T["FLIPSUMMONING"], T["SET"]):
+            code = int(event.get("code") or 0)
+            board[
+                (event.get("controller"), event.get("location"), event.get("sequence"))
+            ] = code
+            who = side(event.get("controller"))
+            if kind == T["SET"]:
+                add(
+                    "summon",
+                    f"{who} sets {replay_card_name(code) if code else 'a card'}",
+                )
+            elif kind == T["FLIPSUMMONING"]:
+                add("summon", f"{who} Flip Summons {replay_card_name(code)}")
+            elif kind == T["SPSUMMONING"]:
+                add("summon", f"{who} Special Summons {replay_card_name(code)}")
+            else:
+                add("summon", f"{who} Summons {replay_card_name(code)}")
+        elif kind == T["MOVE"]:
+            code = int(event.get("card") or 0)
+            origin, target = event.get("from") or {}, event.get("to") or {}
+            if origin.get("location") in (LOC_MZONE, LOC_SZONE):
+                board.pop(
+                    (
+                        origin.get("controller"),
+                        origin.get("location"),
+                        origin.get("sequence"),
+                    ),
+                    None,
+                )
+            if target.get("location") in (LOC_MZONE, LOC_SZONE):
+                board[
+                    (
+                        target.get("controller"),
+                        target.get("location"),
+                        target.get("sequence"),
+                    )
+                ] = code
+                continue  # a summon, set or activation says it already
+            where, came = target.get("location"), origin.get("location")
+            if not code or where == came or where not in REPLAY_LOCATIONS:
+                continue
+            if where == LOC_HAND and came == LOC_DECK:
+                add(
+                    "move",
+                    f"{side(target.get('controller'))} adds {replay_card_name(code)} to the hand",
+                )
+            elif where in (LOC_GRAVE, LOC_REMOVED, LOC_DECK, LOC_EXTRA, LOC_HAND):
+                add(
+                    "move",
+                    f"{replay_card_name(code)} goes to {REPLAY_LOCATIONS[where]}",
+                )
+        elif kind == T["CHAINING"]:
+            add(
+                "chain",
+                f"Chain {event.get('chain_size', 1)}: {side(event.get('controller'))} activates "
+                f"{replay_card_name(event.get('code'))}",
+            )
+        elif kind == T["ATTACK"]:
+            attacker = (
+                replay_card_name(at(event.get("card")))
+                if at(event.get("card"))
+                else "A monster"
+            )
+            target = event.get("target")
+            aim = (
+                "directly"
+                if not target
+                else f"{replay_card_name(at(target)) if at(target) else 'a monster'}"
+            )
+            add("attack", f"{attacker} attacks {aim}")
+        elif kind == T["BATTLE"]:
+            first, second = event.get("card") or {}, event.get("target") or {}
+            text = (
+                f"Battle: {replay_card_name(at(first)) if at(first) else 'attacker'} ({first.get('attack', '?')}) vs "
+                f"{replay_card_name(at(second)) if at(second) else 'defender'} ({second.get('attack', '?')})"
+            )
+            gone = [
+                n
+                for n, d in (("attacker", first), ("defender", second))
+                if d.get("destroyed")
+            ]
+            add("battle", text + (f" - {' and '.join(gone)} destroyed" if gone else ""))
+        elif kind == T["DAMAGE"]:
+            lose(event.get("player"), event.get("amount", 0))
+            add(
+                "lp",
+                f"{side(event.get('player'))} takes {event.get('amount', 0)} damage",
+            )
+        elif kind == T["PAY_LPCOST"]:
+            lose(event.get("player"), event.get("amount", 0))
+            add("lp", f"{side(event.get('player'))} pays {event.get('amount', 0)} LP")
+        elif kind == T["RECOVER"]:
+            if event.get("player") in (0, 1):
+                lp[event["player"]] += int(event.get("amount", 0))
+            add("lp", f"{side(event.get('player'))} gains {event.get('amount', 0)} LP")
+        elif kind == T["LPUPDATE"]:
+            if event.get("player") in (0, 1):
+                lp[event["player"]] = int(event.get("lp", 0))
+        elif kind == T["WIN"]:
+            add(
+                "win",
+                (
+                    "The duel ends in a draw"
+                    if event.get("player") not in (0, 1)
+                    else f"{side(event['player'])} wins"
+                ),
+            )
+    if not steps:
+        add("phase", "This recording has no events")
+    return {
+        "players": names,
+        "start_lp": REPLAY_START_LP,
+        "turns": turn,
+        "truncated": len(events) >= REPLAY_EVENT_CAP,
+        "steps": steps,
+    }
+
+
+def find_replay(record_id):
+    return next(
+        (r for r in list(STATE.duel_records) if str(r.get("id")) == str(record_id)),
+        None,
+    )
+
+
+def replay_outcome_for(record, player_id):
+    """'Win', 'Loss' or 'Draw' as the player saw it, '' when the player was not in the duel."""
+    if player_id not in (record.get("player_1_id"), record.get("player_2_id")):
+        return ""
+    winner = record.get("winner_id")
+    return "Draw" if winner is None else ("Win" if winner == player_id else "Loss")
+
+
+def replay_summary(record):
+    return (
+        f"{record.get('id')}  {str(record.get('date', ''))[:16]}  "
+        f"{_resolve_replay_player_name(record, 1)} vs {_resolve_replay_player_name(record, 2)}  "
+        f"{record.get('result', '')}"
+    )
+
+
+def chat_replays(player, arg):
+    """`replays` lists your last duels, `replay ID` gives one's summary and where to watch it."""
+    mine = [
+        r for r in reversed(STATE.duel_records)
+        if player["player_id"] in (r.get("player_1_id"), r.get("player_2_id"))
+    ]  # fmt: skip
+    arg = arg.strip()
+    if arg:
+        record = find_replay(arg)
+        if record is None:
+            return [f'No recording "{arg}". replays lists your duels.']
+        steps = replay_steps(record)
+        outcome = replay_outcome_for(record, player["player_id"])
+        return [
+            f"Duel {record.get('id')}: {record.get('player_1_name')} vs {record.get('player_2_name')}"
+            f"{' (' + outcome + ')' if outcome else ''}, {steps['turns']} turns, {len(steps['steps'])} steps.",
+            (
+                "Watch it in the game: Duel Log > Server Duel Logs (or Latest Duel Logs after a duel between players) > Play."
+                if any(
+                    r["duel_id"] == _dlog_duel_number(record.get("id"))
+                    for r in dlog_index()
+                )
+                else "The game has no log of it; a browser can play it at /web/replay/"
+                + str(record.get("id"))
+                + "."
+            ),
+        ]
+    if not mine:
+        return ["You have no recorded duels yet."]
+    lines = []
+    for record in mine[:6]:
+        other = 2 if record.get("player_1_id") == player["player_id"] else 1
+        lines.append(
+            f"{record.get('id')}: {replay_outcome_for(record, player['player_id']) or '?'} vs "
+            f"{_resolve_replay_player_name(record, other)} ({str(record.get('date', ''))[:10]})"
+        )
+    lines.append("replay ID gives the link to watch one.")
+    return lines
+
+
+def _admin_replays(args):
+    count = int(args[0]) if args and args[0].isdigit() else 20
+    records = list(STATE.duel_records)[-max(1, min(500, count)) :]
+    if not records:
+        return "no duels have been recorded"
+    return "\n".join(replay_summary(r) for r in reversed(records))
+
+
+def _admin_export_replay(args):
+    if not args:
+        raise ValueError(
+            "usage: export-replay ID   (writes data/replays/replay-ID.json and .txt)"
+        )
+    record_id = args[0]
+    if not REPLAY_ID_PATTERN.match(record_id):
+        raise ValueError("a recording id is letters, digits, - and _")
+    record = find_replay(record_id)
+    if record is None:
+        raise ValueError(f"no recording {record_id}; try: replays")
+    ensure_game()
+    steps = replay_steps(record)
+    folder = DATA_DIR / "replays"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"replay-{record_id}.json").write_text(
+        json.dumps({"record": record, "replay": steps}, ensure_ascii=False, indent=1),
+        encoding="utf-8",
+    )
+    text = [replay_summary(record), ""]
+    for step in steps["steps"]:
+        text.append(f"[{step['lp0']:>5} | {step['lp1']:>5}]  {step['t']}")
+    (folder / f"replay-{record_id}.txt").write_text(
+        "\n".join(text) + "\n", encoding="utf-8"
+    )
+    return f"saved {folder / f'replay-{record_id}.json'} and .txt ({len(steps['steps'])} steps)"
+
+
+REPLAY_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title><style>
+:root{--bg:#10131a;--fg:#e6e9ef;--mut:#8ea0c0;--line:#2a3040;--card:#171c27;--a:#5b9cff;--b:#ff7b72;--hi:#243049}
+@media (prefers-color-scheme:light){:root{--bg:#f6f7fa;--fg:#1b2030;--mut:#5a6783;--line:#d5d9e3;--card:#fff;--a:#1f6feb;--b:#d1242f;--hi:#dce8ff}}
+body{font-family:system-ui,sans-serif;margin:0;background:var(--bg);color:var(--fg)}main{max-width:880px;margin:0 auto;padding:1em}
+h1{font-size:1.25em;margin:.2em 0}a{color:var(--a)}.sub{color:var(--mut);font-size:.9em}
+.lp{display:grid;grid-template-columns:1fr 1fr;gap:1em;margin:1em 0}.side{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.6em .8em}
+.side b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar{height:10px;background:var(--line);border-radius:5px;margin:.4em 0;overflow:hidden}
+.bar i{display:block;height:100%;transition:width .3s}.n{font-size:1.5em;font-variant-numeric:tabular-nums}
+.ctl{display:flex;flex-wrap:wrap;gap:.5em;align-items:center;margin:.6em 0}button,select{font:inherit;padding:.35em .8em;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+input[type=range]{flex:1;min-width:140px}#log{list-style:none;margin:.6em 0;padding:0;max-height:55vh;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+#log li{padding:.3em .8em;border-bottom:1px solid var(--line);cursor:pointer;opacity:.4}#log li.past{opacity:1}#log li.now{background:var(--hi);opacity:1;font-weight:600}
+#log li.turn{color:var(--a);font-weight:600}#log li.win{color:var(--b);font-weight:700}#log li.phase{color:var(--mut);font-size:.9em}
+</style></head><body><main><p class="sub"><a href="/web/replays">&larr; all duels</a></p><h1>__TITLE__</h1><div class="sub" id="meta"></div>
+<div class="lp"><div class="side"><b id="n0"></b><div class="bar"><i id="b0" style="background:var(--a)"></i></div><span class="n" id="l0"></span></div>
+<div class="side"><b id="n1"></b><div class="bar"><i id="b1" style="background:var(--b)"></i></div><span class="n" id="l1"></span></div></div>
+<div class="ctl"><button id="first">|&lt;</button><button id="prev">&lt;</button><button id="play">Play</button><button id="next">&gt;</button><button id="last">&gt;|</button>
+<select id="speed"><option value="1600">0.5x</option><option value="800" selected>1x</option><option value="400">2x</option><option value="150">5x</option></select>
+<input id="pos" type="range" min="0" value="0"><span id="turn" class="sub"></span></div><ul id="log"></ul></main>
+<script type="application/json" id="data">__DATA__</script><script>
+const D=JSON.parse(document.getElementById('data').textContent),S=D.steps,$=id=>document.getElementById(id);let i=-1,timer=null;
+$('n0').textContent=D.players[0];$('n1').textContent=D.players[1];
+$('meta').textContent=D.turns+' turns, '+S.length+' steps'+(D.truncated?' (the recording was cut off at its size limit)':'');
+$('pos').max=S.length;const log=$('log');
+S.forEach((s,k)=>{const li=document.createElement('li');li.className=s.k;li.textContent=s.t;li.onclick=()=>show(k);log.appendChild(li)});
+function show(n){i=Math.max(-1,Math.min(S.length-1,n));const s=i<0?{lp0:D.start_lp,lp1:D.start_lp,turn:0}:S[i];
+[0,1].forEach(p=>{const v=s['lp'+p];$('l'+p).textContent=v;$('b'+p).style.width=Math.min(100,v/D.start_lp*100)+'%'});
+$('turn').textContent=s.turn?'Turn '+s.turn:'Start';$('pos').value=i+1;
+[...log.children].forEach((li,k)=>{li.classList.toggle('now',k===i);li.classList.toggle('past',k<=i)});
+if(i>=0)log.children[i].scrollIntoView({block:'nearest'});if(i>=S.length-1)stop()}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='Play'}
+function play(){if(timer){stop();return}if(i>=S.length-1)show(-1);$('play').textContent='Pause';timer=setInterval(()=>show(i+1),+$('speed').value)}
+$('play').onclick=play;$('next').onclick=()=>{stop();show(i+1)};$('prev').onclick=()=>{stop();show(i-1)};
+$('first').onclick=()=>{stop();show(-1)};$('last').onclick=()=>{stop();show(S.length-1)};$('pos').oninput=e=>{stop();show(+e.target.value-1)};
+$('speed').onchange=()=>{if(timer){stop();play()}};
+document.onkeydown=e=>{if(e.key==='ArrowRight')$('next').click();else if(e.key==='ArrowLeft')$('prev').click();else if(e.key===' '){e.preventDefault();play()}};
+show(-1);
+</script></body></html>"""
+
+
+def replay_page(record):
+    steps = replay_steps(record)
+    title = f"{steps['players'][0]} vs {steps['players'][1]}"
+    data = json.dumps(steps, ensure_ascii=False).replace("</", "<\\/")
+    return (
+        REPLAY_PAGE.replace("__TITLE__", _html.escape(title))
+        .replace("__DATA__", data)
+        .encode("utf-8")
+    )
+
+
+def replay_list_page():
+    rows = (
+        "".join(
+            f"<tr><td><a href=\"/web/replay/{_html.escape(str(r.get('id')))}\">{_html.escape(str(r.get('id')))}</a></td>"
+            f"<td>{_html.escape(str(r.get('date', '')))}</td>"
+            f"<td>{_html.escape(_resolve_replay_player_name(r, 1))} vs {_html.escape(_resolve_replay_player_name(r, 2))}</td>"
+            f"<td>{_html.escape(str(r.get('result', '')))}</td></tr>"
+            for r in reversed(list(STATE.duel_records)[-100:])
+        )
+        or '<tr><td colspan="4">No duels have been recorded yet.</td></tr>'
+    )
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Duel replays</title>'
+        "<style>body{font-family:sans-serif;margin:2em;background:#10131a;color:#e6e9ef}a{color:#5b9cff}"
+        "table{border-collapse:collapse}th,td{padding:.35em .9em;border-bottom:1px solid #2a3040;text-align:left}"
+        "th{color:#8ea0c0}</style></head><body><h1>Duel replays</h1><table><tr><th>Id</th><th>Date</th><th>Duel</th>"
+        "<th>Result</th></tr>" + rows + "</table></body></html>"
+    ).encode("utf-8")
+
+
+# --- In-game duel logs (.dlog) ----------------------------------------------------
+# The game can replay its own duels: the result packet (0x2009) contains a `dlogURL`, which the client downloads
+# over HTTP into Duel Log > Latest Duel Logs. Selecting Play then runs the duel again on the original field.
+# The Server Duel Logs tab lists retained files through 0x19C8 -> 0x19C9. This is also how players watch NPC duels,
+# because the stock client does not automatically download a log after an NPC duel.
+#
+# The file format is little-endian:
+#   0   u16 0x09E7, u16 1, u32 360 (header size), duel_id, player_1, player_2, match_type, dlv_1, dlv_2, end_time
+#   36  pname_1 (32), pname_2 (32), dlog_comment (256), u32 body length; the body begins at offset 360 and is run-length
+#       encoded as (value, count) byte pairs. It contains 20 u32 values (offsets 376, 440, 9096, 17752, duel_id, end_time,
+#       match_type, 5 and padding zeros), two 8,656-byte player blocks, then a u32 command count and commands {id, 0, p1..p4}.
+# Commands are the messages this server sent to the duel client (janken, card-table updates and engine events).
+# They are recorded from the first player's perspective, with the actual row for every card, as in Konami's logs.
+# Player prompts (actions, dialogs and card selections) are not recorded, so replay playback never waits for input.
+
+DLOG_MAGIC = 0x09E7
+DLOG_HEADER = 360
+DLOG_BLOCK = 0x21D0
+DLOG_COMMAND_CAP = 12000
+DLOG_MIN_COMMANDS = 30  # a duel that never got going has nothing to replay
+DLOG_PAGE = 20
+DLOG_ALWAYS = frozenset(
+    {1500, 1501, 1502, 1503}
+)  # the janken and the choice of who goes first
+DLOG_NEVER = frozenset({4})  # 4 waits for the player's input
+DLOG_DIR = DATA_DIR / "duellogs"
+DLOG_NAME = re.compile(r"^\d{10}-\d{1,10}-\d{1,10}\.dlog$")
+DLOG_NPC_MARK = "\x01N"  # an NPC side's country
+DLOG_MATCH_END = 1505
+DLOG_DUEL_END = 2
+DLOG_PILE_COUNT = 1023
+_dlog_meta_cache = {}
+
+
+def dlog_pack(body):
+    """The client's run-length coding: (value, count) pairs, runs up to 255."""
+    out = bytearray()
+    at, size = 0, len(body)
+    while at < size:
+        value = body[at]
+        run = 1
+        while at + run < size and run < 255 and body[at + run] == value:
+            run += 1
+        out += bytes((value, run))
+        at += run
+    return bytes(out)
+
+
+def dlog_unpack(coded):
+    out = bytearray()
+    for at in range(0, len(coded) - 1, 2):
+        out += bytes((coded[at],)) * coded[at + 1]
+    return bytes(out)
+
+
+def _dlog_text(text, size):
+    data = str(text or "").encode("utf-8", "replace")[
+        : size - 1
+    ]  # keep a NUL: the client reads a C string
+    return data + b"\0" * (size - len(data))
+
+
+def dlog_side_block(side):
+    """One player's block: 11 u32s, name, avatar (128), country (4), 32 speech lines and the deck's name."""
+    wins, losses, draws = (list(side.get("record", (0, 0, 0))) + [0, 0, 0])[:3]
+    head = (
+        int(side.get("player_id", 0)), int(side.get("level", 0)), int(side.get("main", 0)), int(side.get("extra", 0)),
+        int(side.get("title", 0)), 0, int(side.get("player_type", 0)), int(side.get("protector", 0)),
+        int(wins), int(losses), int(draws),
+    )  # fmt: skip
+    out = struct.pack("<11I", *head)
+    out += _dlog_text(side.get("name", ""), 32)
+    avatar = bytes(side.get("avatar") or b"")[:128]
+    out += avatar + b"\0" * (128 - len(avatar))
+    out += (
+        str(side.get("country") or "").encode("latin-1", "replace")[:3].ljust(4, b"\0")
+    )
+    speeches = list(side.get("speeches") or [])
+    for index in range(32):
+        out += _dlog_text(speeches[index] if index < len(speeches) else "", 256)
+    out += b"\0" * 256
+    assert len(out) == DLOG_BLOCK, len(out)
+    return out
+
+
+def build_dlog(duel_id, end_time, match_type, sides, commands, comment=""):
+    """The bytes of a .dlog: `sides` are the two players (the one who went first first), `commands` tuples of
+    (id, p1, p2, p3, p4)."""
+    ints = [
+        DLOG_HEADER + 16, DLOG_HEADER + 80, DLOG_HEADER + 80 + DLOG_BLOCK, DLOG_HEADER + 80 + 2 * DLOG_BLOCK,
+        duel_id, end_time, match_type, 5,
+    ] + [0] * 12  # fmt: skip
+    body = (
+        struct.pack("<20I", *ints)
+        + dlog_side_block(sides[0])
+        + dlog_side_block(sides[1])
+    )
+    body += struct.pack("<I", len(commands))
+    for command in commands:
+        body += struct.pack(
+            "<6I", int(command[0]), 0, *[int(p) & 0xFFFFFFFF for p in command[1:5]]
+        )
+    header = struct.pack(
+        "<HHIIIIIIII", DLOG_MAGIC, 1, DLOG_HEADER, duel_id, int(sides[0]["player_id"]), int(sides[1]["player_id"]),
+        match_type, int(sides[0].get("level", 0)), int(sides[1].get("level", 0)), end_time,
+    )  # fmt: skip
+    header += _dlog_text(sides[0].get("name", ""), 32) + _dlog_text(
+        sides[1].get("name", ""), 32
+    )
+    header += _dlog_text(comment, 256) + struct.pack("<I", len(body))
+    assert len(header) == DLOG_HEADER, len(header)
+    return header + dlog_pack(body)
+
+
+def _dlog_cstr(data):
+    return data.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def dlog_header(data):
+    """The fields the client lists a log by (its header loader reads no more); ValueError for anything else."""
+    if len(data) < DLOG_HEADER or struct.unpack_from("<HH", data, 0) != (DLOG_MAGIC, 1):
+        raise ValueError("not a duel log")
+    keys = (
+        "size",
+        "duel_id",
+        "player_1",
+        "player_2",
+        "match_type",
+        "dlv_1",
+        "dlv_2",
+        "end_time",
+    )
+    header = dict(zip(keys, struct.unpack_from("<8I", data, 4)))
+    header.update(
+        pname_1=_dlog_cstr(data[36:68]),
+        pname_2=_dlog_cstr(data[68:100]),
+        comment=_dlog_cstr(data[100:356]),
+    )
+    return header
+
+
+def dlog_parse(data):
+    """A whole log: the header, both sides and every command."""
+    header = dlog_header(data)
+    body = dlog_unpack(data[DLOG_HEADER:])
+    if len(body) != struct.unpack_from("<I", data, 356)[0]:
+        raise ValueError("the body's length does not match")
+    header["ints"] = list(struct.unpack_from("<20I", body, 0))
+    sides = []
+    for start in (80, 80 + DLOG_BLOCK):
+        block = body[start : start + DLOG_BLOCK]
+        keys = (
+            "player_id",
+            "level",
+            "main",
+            "extra",
+            "title",
+            "unknown",
+            "player_type",
+            "protector",
+            "wins",
+            "losses",
+            "draws",
+        )
+        side = dict(zip(keys, struct.unpack_from("<11I", block, 0)))
+        side.update(name=_dlog_cstr(block[44:76]), country=_dlog_cstr(block[204:208]))
+        sides.append(side)
+    header["sides"] = sides
+    at = 80 + 2 * DLOG_BLOCK
+    count = struct.unpack_from("<I", body, at)[0]
+    header["commands"] = [
+        list(struct.unpack_from("<6I", body, at + 4 + 24 * i)) for i in range(count)
+    ]
+    return header
+
+
+def dlog_valid_name(name):
+    return bool(DLOG_NAME.match(str(name)))
+
+
+def dlog_save(name, data):
+    DLOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = DLOG_DIR / name
+    temporary = path.with_name(name + ".tmp")
+    temporary.write_bytes(data)
+    temporary.replace(path)
+    files = sorted(p for p in DLOG_DIR.glob("*.dlog") if dlog_valid_name(p.name))
+    for old in files[: max(0, len(files) - max(1, int(DLOG_KEEP)))]:
+        try:
+            old.unlink()
+            _dlog_meta_cache.pop(old.name, None)
+        except OSError:
+            pass
+
+
+def dlog_read(name):
+    if not dlog_valid_name(name):
+        return None
+    try:
+        return (DLOG_DIR / name).read_bytes()
+    except OSError:
+        return None
+
+
+def dlog_index():
+    """The kept logs' headers, newest first, one per duel (two players of a duel each have a copy)."""
+    rows, seen = [], set()
+    for path in sorted(
+        (p for p in DLOG_DIR.glob("*.dlog") if dlog_valid_name(p.name)), reverse=True
+    ):
+        meta = _dlog_meta_cache.get(path.name)
+        if meta is None:
+            try:
+                meta = dlog_header(path.read_bytes()[:DLOG_HEADER])
+            except (OSError, ValueError, struct.error):
+                continue
+            _dlog_meta_cache[path.name] = meta
+        key = (meta["duel_id"], meta["end_time"], meta["player_1"], meta["player_2"])
+        if key not in seen:
+            seen.add(key)
+            rows.append({**meta, "filename": path.name})
+    return rows
+
+
+def _connection_host(session):
+    """The address the client reached this server on, None when it cannot be told."""
+    try:
+        host = session.writer.get_extra_info("sockname")[0]
+    except Exception:
+        return None
+    if not host or host in ("0.0.0.0", "::"):
+        return None
+    return f"[{host}]" if ":" in host else host
+
+
+def dlog_url(name, host=None):
+    base = (
+        str(config_value("duel_log_url_base", "") or "").rstrip("/")
+        or f"http://{host or FRONT_ADDRESS}:{HTTP_PORT}"
+    )
+    return f"{base}/duellogs/{name}"
+
+
+# --- Putting a log where the game lists it --------------------------------------------------
+# Latest Duel Logs lists the *.dlog files of  <Documents>\Yu-Gi-Oh! ONLINE 3\players\<player's name>\duellogs\myduels\
+# After a duel between players the client downloads the log itself from the dlogURL, but the
+# stock client does not after an NPC duel, so the server also puts the file there when the game is on this computer.
+# The folder is worked out, not typed: the Documents folder as Windows has it (it may be redirected, e.g. to OneDrive)
+# and the player's name as the server has it.
+
+GAME_FOLDER_NAME = "Yu-Gi-Oh! ONLINE 3"
+DLOG_INSTALLED_MAX = 100  # the client keeps this many in myduels
+_dlog_install_noted = set()
+
+
+def game_documents_dir():
+    """<Documents>\\Yu-Gi-Oh! ONLINE 3: game_documents_dir in the launcher config when given, else where Windows says."""
+    configured = str(config_value("game_documents_dir", "") or "").strip()
+    if configured:
+        return Path(configured)
+    if sys.platform == "win32":
+        try:
+            buffer = ctypes.create_unicode_buffer(260)
+            if (
+                ctypes.windll.shell32.SHGetFolderPathW(None, 0x8005, None, 0, buffer)
+                == 0
+            ):  # CSIDL_PERSONAL | CREATE
+                return Path(buffer.value) / GAME_FOLDER_NAME
+        except Exception:
+            pass
+    return Path.home() / "Documents" / GAME_FOLDER_NAME
+
+
+def dlog_player_dir(pname):
+    """The player's own folder of the game, or None for a name that cannot be a folder."""
+    pname = str(pname or "")
+    if (
+        not pname
+        or pname in (".", "..")
+        or any(ch in pname for ch in '<>:"/\\|?*')
+        or pname != pname.strip()
+    ):
+        return None
+    return game_documents_dir() / "players" / pname
+
+
+def dlog_install(name, data, owner_id):
+    """Copies a log into the owner's myduels folder; returns its path, or None (and says why once)."""
+    player = STATE.player(owner_id) or {}
+    base = dlog_player_dir(player.get("pname"))
+    where = (
+        f"{base}"
+        if base
+        else f"(player {owner_id}: {player.get('pname')!r} is not usable as a folder name)"
+    )
+    if base is None or not base.is_dir():
+        if where not in _dlog_install_noted:
+            _dlog_install_noted.add(where)
+            log.info(
+                "[DuelLog] Not copied into the game: %s does not exist on this computer (the game is elsewhere, or "
+                "its player folder has another name; the admin operation dlog-folder shows what is there)",
+                where,
+            )
+        return None
+    folder = base / "duellogs" / "myduels"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / name
+    temporary = target.with_name(name + ".tmp")
+    temporary.write_bytes(data)
+    temporary.replace(target)
+    files = list(folder.glob("*.dlog"))
+    for old in sorted(p for p in files if dlog_valid_name(p.name))[
+        : max(0, len(files) - DLOG_INSTALLED_MAX)
+    ]:
+        try:
+            old.unlink()  # only the server's own files, oldest first, to stay at the client's limit
+        except OSError:
+            pass
+    return target
+
+
+def dlog_rows(fields, host=None):
+    """The items of 0x19C9 for 0x19C8 {pname, offset}: the newest logs, those of a player when a name is asked."""
+    wanted = str(fields.get("pname") or "").strip().lower()
+    try:
+        offset = max(0, int(fields.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    rows = [
+        r for r in dlog_index()
+        if not wanted or wanted in r["pname_1"].lower() or wanted in r["pname_2"].lower()
+    ]  # fmt: skip
+    return [
+        {
+            "end_time": r["end_time"], "match_type": r["match_type"], "dlv_1": r["dlv_1"], "dlv_2": r["dlv_2"],
+            "pname_1": r["pname_1"], "pname_2": r["pname_2"], "dlog_comment": r["comment"], "duel_id": r["duel_id"],
+            "filename": r["filename"], "dlogURL": dlog_url(r["filename"], host),
+        }
+        for r in rows[offset : offset + DLOG_PAGE]
+    ]  # fmt: skip
+
+
+def _dlog_duel_number(duel_id):
+    try:
+        return int(duel_id) & 0xFFFFFFFF
+    except (TypeError, ValueError):
+        return zlib.crc32(str(duel_id).encode()) & 0xFFFFFFFF
+
+
+def _dlog_side(player_id, seat, counts, npc_id):
+    """One player of the replay as the duel's record knows them."""
+    main, extra = counts[0 + 2 * seat], counts[1 + 2 * seat]
+    if player_id == npc_id:
+        return {
+            "player_id": player_id, "name": NPC_PLAYER_NAMES.get(int(player_id), f"NPC {player_id}"), "level": 0,
+            "main": main, "extra": extra, "player_type": 1, "country": DLOG_NPC_MARK,
+        }  # fmt: skip
+    player = STATE.player(player_id) or {}
+    return {
+        "player_id": player_id, "name": player.get("pname", f"Player {player_id}"), "level": int(player.get("dlv", 1) or 1),
+        "main": main, "extra": extra, "title": int(player.get("title", 0) or 0), "player_type": 0,
+        "country": str(player.get("country") or ""), "avatar": player.get("avatar1") or b"",
+        "record": (player.get("n_win", 0), player.get("n_lose", 0), player.get("n_draw", 0)),
+        "speeches": [player.get(f"speech{i:02d}", "") for i in range(23)],
+    }  # fmt: skip
+
+
+def dlog_finish(session, duel_id, duel, result, reason, peer):
+    """Keeps the log of the duel that has just ended for `session`'s player; returns the URL the client fetches it
+    from, or None. The commands are those the first player's client was sent, so that is whose session is read.
+    """
+    if not DUEL_LOGS:
+        return None
+    candidates = [session] + ([peer] if peer is not None else [])
+    leader = next(
+        (s for s in candidates if getattr(s, "_dlog_first", None) == 0), session
+    )
+    meta = getattr(leader, "_dlog_meta", None)
+    commands = list(getattr(leader, "_dlog", ()))
+    if meta is None or len(commands) < DLOG_MIN_COMMANDS:
+        return None
+    lead_result = result if leader is session else {1: 2, 2: 1, 3: 3}.get(result, 3)
+    commands.append((DLOG_DUEL_END, lead_result, int(reason), 0, 0))
+    commands.append((DLOG_MATCH_END, lead_result, 0, 0, 0))
+    players = list(duel.get("players", ()))
+    other = next((p for p in players if p != leader.player_id), 0)
+    npc_id = duel.get("npc_player_id")
+    sides = [
+        _dlog_side(leader.player_id, 0, meta["counts"], npc_id),
+        _dlog_side(other, 1, meta["counts"], npc_id),
+    ]
+    end_time = int(time.time())
+    number = _dlog_duel_number(duel_id)
+    data = build_dlog(
+        number,
+        end_time,
+        int((duel.get("rule") or {}).get("match_type", 4) or 4),
+        sides,
+        commands,
+    )
+    name = f"{end_time:010d}-{number}-{session.player_id}.dlog"
+    dlog_save(name, data)
+    log.info(
+        "[DuelLog] Kept %s: %d commands, %d bytes, replay of player %s's side",
+        name,
+        len(commands),
+        len(data),
+        leader.player_id,
+    )
+    if DUEL_LOG_INSTALL:
+        try:
+            placed = dlog_install(name, data, session.player_id)
+        except OSError as exc:
+            placed = None
+            log.warning(
+                "[DuelLog] Could not copy %s into the game folder: %s", name, exc
+            )
+        if placed is not None:
+            log.info("[DuelLog] In the game: %s (Duel Log > Latest Duel Logs)", placed)
+    return dlog_url(name, _connection_host(session))
+
+
+def dlog_items(limit=200):
+    """The kept duel logs for the dashboard: what the game's Server Duel Logs tab lists, with the size and the URL."""
+    items = []
+    for row in dlog_index()[:limit]:
+        try:
+            size = (DLOG_DIR / row["filename"]).stat().st_size
+        except OSError:
+            size = 0
+        items.append(
+            {
+                "filename": row["filename"],
+                "date": datetime.fromtimestamp(row["end_time"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "player_1_name": row["pname_1"], "player_2_name": row["pname_2"],
+                "dlv_1": row["dlv_1"], "dlv_2": row["dlv_2"], "duel_id": row["duel_id"],
+                "size": size, "url": dlog_url(row["filename"]),
+            }
+        )  # fmt: skip
+    return items
+
+
+def _admin_dlog_folder(args):
+    """Where the game looks for a player's duel logs on this computer, and what it finds there."""
+    documents = game_documents_dir()
+    lines = [
+        f"the game's Documents folder: {documents}  ({'found' if documents.is_dir() else 'NOT FOUND'})"
+    ]
+    players_dir = documents / "players"
+    found = (
+        sorted(p.name for p in players_dir.iterdir() if p.is_dir())
+        if players_dir.is_dir()
+        else []
+    )
+    lines.append(f"player folders there: {', '.join(found) if found else 'none'}")
+    if args:
+        wanted = [_target(args, "dlog-folder [PLAYER]")]
+    else:
+        wanted = [p for account in STATE.accounts.values() for p in account.players]
+    for player in wanted:
+        base = dlog_player_dir(player.get("pname"))
+        if base is None:
+            lines.append(
+                f"{player.get('pname')!r} (id {player['player_id']}): not usable as a folder name"
+            )
+            continue
+        mine = base / "duellogs" / "myduels"
+        count = len(list(mine.glob("*.dlog"))) if mine.is_dir() else 0
+        state = (
+            "player folder found" if base.is_dir() else "NO player folder of that name"
+        )
+        lines.append(
+            f"{player['pname']} (id {player['player_id']}): {mine}  [{state}; {count} logs in myduels]"
+        )
+    return "\n".join(lines)
+
+
+def _admin_install_dlogs(args):
+    """Copies the kept logs of a player (or of everyone) into the game's folders."""
+    owners = {}
+    for account in STATE.accounts.values():
+        for player in account.players:
+            owners[player["player_id"]] = player
+    wanted = (
+        {_target(args, "install-dlogs [PLAYER]")["player_id"]} if args else set(owners)
+    )
+    placed, skipped = 0, 0
+    for path in sorted(DLOG_DIR.glob("*.dlog")):
+        if not dlog_valid_name(path.name):
+            continue
+        owner = int(path.stem.rsplit("-", 1)[1])
+        if owner not in wanted or owner not in owners:
+            continue
+        target = dlog_install(path.name, path.read_bytes(), owner)
+        placed, skipped = (
+            (placed + 1, skipped) if target is not None else (placed, skipped + 1)
+        )
+    if not placed and not skipped:
+        return "no kept duel logs for that player"
+    return f"copied {placed} duel logs into the game folder" + (
+        f"; {skipped} could not be (see dlog-folder)" if skipped else ""
+    )
+
+
+def _admin_duel_logs(args):
+    count = int(args[0]) if args and args[0].isdigit() else 20
+    rows = dlog_index()[: max(1, min(500, count))]
+    if not rows:
+        return "no duel logs are kept"
+    return "\n".join(
+        f"{r['filename']}  {datetime.fromtimestamp(r['end_time'], timezone.utc):%Y-%m-%d %H:%M} UTC  "
+        f"Lv{r['dlv_1']} {r['pname_1']} V.S. Lv{r['dlv_2']} {r['pname_2']}"
+        for r in rows
+    )
+
+
+def dlog_problems(data):
+    """What is wrong with a log against the layout the game's loaders read; [] when nothing is."""
+    problems = []
+    try:
+        info = dlog_parse(data)
+    except (ValueError, struct.error, IndexError) as exc:
+        return [f"cannot be read as a duel log: {exc}"]
+    if info["size"] != DLOG_HEADER:
+        problems.append(
+            f"the header says its size is {info['size']}, not {DLOG_HEADER}"
+        )
+    offsets = info["ints"][:4]
+    wanted = [
+        DLOG_HEADER + 16,
+        DLOG_HEADER + 80,
+        DLOG_HEADER + 80 + DLOG_BLOCK,
+        DLOG_HEADER + 80 + 2 * DLOG_BLOCK,
+    ]
+    if offsets != wanted:
+        problems.append(f"the body's offsets are {offsets}, not {wanted}")
+    if (
+        info["ints"][4] != info["duel_id"]
+        or info["ints"][5] != info["end_time"]
+        or info["ints"][6] != info["match_type"]
+    ):
+        problems.append(
+            "the body's duel id, end time or match type differ from the header's"
+        )
+    if not 0 < info["end_time"] < 0x7FFFFFFF:
+        problems.append(
+            f"end_time {info['end_time']} is outside what the game's _localtime32 prints"
+        )
+    if not info["pname_1"] or not info["pname_2"]:
+        problems.append("a player's name is empty")
+    if len(info["commands"]) < DLOG_MIN_COMMANDS:
+        problems.append(f"only {len(info['commands'])} commands: nothing to replay")
+    ids = [c[0] for c in info["commands"]]
+    if 1000 not in ids:
+        problems.append("no card table (command 1000): the duel could not be set up")
+    if DLOG_MATCH_END not in ids[-3:]:
+        problems.append("does not end with the match end (command 1505)")
+    return problems
+
+
+def _admin_inspect_dlog(args):
+    if len(args) != 1:
+        raise ValueError(
+            "usage: inspect-dlog NAME.dlog | PATH.dlog   (duel-logs lists the names)"
+        )
+    if dlog_valid_name(args[0]):
+        data = dlog_read(args[0])
+    elif args[0].lower().endswith(".dlog") and Path(args[0]).is_file():
+        data = Path(
+            args[0]
+        ).read_bytes()  # a copy somewhere else, e.g. in the game's myduels
+    else:
+        data = None
+    if data is None:
+        raise ValueError(f"no log {args[0]}")
+    problems = dlog_problems(data)
+    verdict = (
+        "no problems found against the layout the game reads"
+        if not problems
+        else "PROBLEMS:\n  " + "\n  ".join(problems)
+    )
+    try:
+        info = dlog_parse(data)
+    except (ValueError, struct.error, IndexError):
+        return f"{args[0]}: {len(data)} bytes\n{verdict}"
+    counts = {}
+    for command in info["commands"]:
+        counts[command[0]] = counts.get(command[0], 0) + 1
+    first = ", ".join(str(c[0]) for c in info["commands"][:12])
+    top = ", ".join(
+        f"{c}x{n}" for c, n in sorted(counts.items(), key=lambda kv: -kv[1])[:12]
+    )
+    return (
+        f"{args[0]}: {len(data)} bytes, duel {info['duel_id']}, {len(info['commands'])} commands\n{verdict}\n"
+        f"side 1: {info['sides'][0]['name']} (id {info['sides'][0]['player_id']}, deck {info['sides'][0]['main']}+{info['sides'][0]['extra']})\n"
+        f"side 2: {info['sides'][1]['name']} (id {info['sides'][1]['player_id']}, deck {info['sides'][1]['main']}+{info['sides'][1]['extra']})\n"
+        f"opens with: {first}\nmost frequent: {top}\nends with: {', '.join(str(c[0]) for c in info['commands'][-3:])}"
+    )
+
+
+# --- Win/loss tally ------------------------------------------------------------------
+# The client displays a player's wins and losses in three places:
+#   * Result screen: the 0x2009 `resultData` fields {win, lose, draw, win_add, lose_add, draw_add} are that player's
+#     record against this opponent (a player ID or an NPC virtual ID). The relevant *_add value is 1 for the duel just
+#     played. The opponent's panel shows the same record with wins and losses swapped.
+#   * NPC panel: the player's `npcbin` record (2,048 bytes, read up to NPC level ID 256) stores four little-endian
+#     u16 values per level at 8 * (id - 1) + 2k: k=0 wins, 1 losses, 2 draws and 3 experience.
+#     Experience is awarded as 100 for a win, 50 for a draw and 10 for a loss. Wins unlock higher NPC levels;
+#     the roster checks thresholds of 100, 200 and 300 against the relevant level's own ID.
+#   * Profile: lifetime totals (`n_win`, `n_lose`, `n_draw`).
+# These values are sent in the 0x2009 result packet and in the player record that the client subsequently re-reads.
+
+NPCBIN_SIZE = 2048
+NPC_EXPERIENCE_FOR = {1: 100, 2: 10, 3: 50}  # by result: win, loss, draw
+RESULT_COLUMN = {1: 0, 2: 1, 3: 2}  # win, loss, draw -> the column of a record
+
+
+def duel_record_vs(player, opponent_id):
+    """[wins, losses, draws] of the player against one opponent."""
+    entry = (player.get("vs") or {}).get(int(opponent_id))
+    return [int(n) for n in entry] if entry else [0, 0, 0]
+
+
+def npc_level_id(opponent_id):
+    """The level id (NPC deck id, 120 and up) a virtual NPC player id stands for, or None for anyone else."""
+    level = int(opponent_id) - NPC_VIRTUAL_BASE
+    return level if 1 <= level <= NPCBIN_SIZE // 8 else None
+
+
+def npcbin_record(player, level_id):
+    """(wins, losses, draws, experience) the player's npcbin holds for an NPC level id."""
+    blob = player.get("npcbin")
+    base = 8 * (int(level_id) - 1)
+    if not isinstance(blob, (bytes, bytearray)) or level_id < 1 or base + 8 > len(blob):
+        return (0, 0, 0, 0)
+    return struct.unpack_from("<4H", bytes(blob), base)
+
+
+def npcbin_count(player, level_id, result):
+    """Counts a duel against an NPC level in the player's npcbin; False when the id is outside what it holds."""
+    base = 8 * (int(level_id) - 1)
+    if level_id < 1 or base + 8 > NPCBIN_SIZE:
+        return False
+    blob = bytearray(player.get("npcbin") or b"")
+    blob.extend(b"\0" * (NPCBIN_SIZE - len(blob)))
+    stats = list(struct.unpack_from("<4H", blob, base))
+    stats[RESULT_COLUMN[result]] = min(0xFFFF, stats[RESULT_COLUMN[result]] + 1)
+    if NPC_EXPERIENCE:
+        stats[3] = min(0xFFFF, stats[3] + NPC_EXPERIENCE_FOR[result])
+    struct.pack_into("<4H", blob, base, *stats)
+    player["npcbin"] = bytes(blob)
+    return True
+
+
+def count_duel(player, opponent_id, result):
+    """Counts a finished duel (result 1 won, 2 lost, 3 drawn) in the player's lifetime totals, in the record against
+    this opponent and, for an NPC, in its npcbin; returns the record against the opponent.
+    """
+    if result not in RESULT_COLUMN:
+        raise ValueError(f"unknown duel result {result!r}")
+    player["n_duelall"] = int(player.get("n_duelall", 0) or 0) + 1
+    total = {1: "n_win", 2: "n_lose", 3: "n_draw"}[result]
+    player[total] = int(player.get(total, 0) or 0) + 1
+    if result == 1:
+        player["win_streak"] = int(player.get("win_streak", 0) or 0) + 1
+    elif result == 2:
+        player["win_streak"] = 0
+    if not opponent_id:
+        return [
+            int(player.get("n_win", 0)),
+            int(player.get("n_lose", 0)),
+            int(player.get("n_draw", 0)),
+        ]
+    versus = player.setdefault("vs", {})
+    record = duel_record_vs(player, opponent_id)
+    record[RESULT_COLUMN[result]] += 1
+    versus[int(opponent_id)] = record
+    level = npc_level_id(opponent_id)
+    if level is not None:
+        npcbin_count(player, level, result)
+    return record
+
+
+def _opponent_name(opponent_id):
+    level = npc_level_id(opponent_id)
+    if level is not None:
+        who = (
+            str(GAME.texts.get(0x5208 + 2 * ((level - 120) // 3), "") or "")
+            if level >= 120
+            else ""
+        )
+        return f"{who} (level id {level})" if who else f"NPC level id {level}"
+    return _public_player_name(opponent_id)
+
+
+def _admin_records(args):
+    if not args:
+        raise ValueError("usage: records PLAYER   (the player's id or name)")
+    player = _target(args, "records PLAYER")
+    wins, losses, draws = (
+        int(player.get(k, 0) or 0) for k in ("n_win", "n_lose", "n_draw")
+    )
+    lines = [
+        f"{player['pname']} (id {player['player_id']}): {wins} won, {losses} lost, {draws} drawn "
+        f"({int(player.get('n_duelall', 0) or 0)} duels), win streak {int(player.get('win_streak', 0) or 0)}"
+    ]
+    for opponent, record in sorted((player.get("vs") or {}).items()):
+        if npc_level_id(opponent) is None:
+            lines.append(
+                f"  against {_opponent_name(opponent)}: {record[0]} won, {record[1]} lost, {record[2]} drawn"
+            )
+    npcs = []
+    for level in range(1, NPCBIN_SIZE // 8 + 1):
+        won, lost, drawn, experience = npcbin_record(player, level)
+        if won or lost or drawn or experience:
+            who = _opponent_name(NPC_VIRTUAL_BASE + level)
+            npcs.append(
+                f"  {who}: {won} won, {lost} lost, {drawn} drawn, experience {experience}"
+            )
+    return "\n".join(
+        lines
+        + (["NPC record (what the game's NPC panel shows):"] + npcs if npcs else [])
+    )
+
+
+NEW_ADMIN_OPS = {
+    "dlog-folder": _admin_dlog_folder,
+    "install-dlogs": _admin_install_dlogs,
+    "records": _admin_records,
+    "duel-logs": _admin_duel_logs,
+    "inspect-dlog": _admin_inspect_dlog,
+    "replays": _admin_replays,
+    "export-replay": _admin_export_replay,
+    "audit": _admin_audit,
+    "settings": _admin_settings,
+    "set": _admin_set,
+    "reset": _admin_reset,
+    "titles": _admin_titles,
+    "grant-title": _admin_grant_title,
+    "revoke-title": _admin_revoke_title,
+}
+NEW_OFFLINE_OPS = set(NEW_ADMIN_OPS)  # saved data or this file's own settings only
+NEW_ADMIN_HELP = """  audit [COUNT] [OP]                what the host changed and when (data/ygo3_audit.jsonl)
+  settings / set NAME VALUE / reset NAME|all   prices and limits that apply without a restart
+  dlog-folder [PLAYER] / install-dlogs [PLAYER]   where the game looks for duel logs, and copy the kept ones there
+  records PLAYER   a player's wins and losses: lifetime, against each opponent, and the NPC panel's
+  duel-logs [COUNT] / inspect-dlog NAME   the logs the game replays in Duel Log, and what one holds
+  replays [COUNT] / export-replay ID   list recorded duels, save one as .json and .txt
+  titles [PLAYER] / grant-title PLAYER TITLE / revoke-title PLAYER TITLE   the titles, and who owns which"""
+
+
 ADMIN_OPS = {
     "ping": _admin_ping,
     "players": _admin_players,
@@ -13713,6 +19145,10 @@ ADMIN_OFFLINE_OPS = {
     "backups",
 }
 ADMIN_STOPPED_ONLY_OPS = {"restore-backup"}
+ADMIN_OPS.update(FEATURE_ADMIN_OPS)
+ADMIN_OFFLINE_OPS.update(FEATURE_OFFLINE_OPS)
+ADMIN_OPS.update(NEW_ADMIN_OPS)
+ADMIN_OFFLINE_OPS.update(NEW_OFFLINE_OPS)
 
 ADMIN_HELP = """Operations (python ygo3_server.py --admin OPERATION [ARGUMENTS]):
   players                        who is online
@@ -13734,14 +19170,29 @@ ADMIN_HELP = """Operations (python ygo3_server.py --admin OPERATION [ARGUMENTS])
   backups                        lists the backups
   restore-backup NAME            puts a backup back (the server must be stopped)
 PLAYER is a player id or a name. Operations run on the live server through its control port when it is up."""
+ADMIN_HELP = ADMIN_HELP.replace(
+    "PLAYER is a player id",
+    FEATURE_ADMIN_HELP + "\n" + NEW_ADMIN_HELP + "\nPLAYER is a player id",
+    1,
+)
 
 
-def admin_execute(op, args):
-    """Runs one operation on this process's state; returns its text. ValueError carries a refusal."""
+def admin_execute(op, args, source="control port"):
+    """Runs one operation on this process's state; returns its text. ValueError carries a refusal.
+
+    Every operation that is not read-only is written to the audit log, refused ones too.
+    """
     handler = ADMIN_OPS.get(op)
     if handler is None:
         raise ValueError(f"unknown operation {op!r}; try: help")
-    return handler([str(arg) for arg in args])
+    arguments = [str(arg) for arg in args]
+    try:
+        message = handler(arguments)
+    except Exception as exc:
+        audit_record(op, arguments, False, exc, source)
+        raise
+    audit_record(op, arguments, True, message, source)
+    return message
 
 
 # --- The control port --------------------------------------------------------
@@ -13896,7 +19347,10 @@ def admin_cli(op, args):
             )
             return 1
         try:
-            answer = {"ok": True, "message": admin_execute(op, args)}
+            answer = {
+                "ok": True,
+                "message": admin_execute(op, args, "command line, server stopped"),
+            }
         except ValueError as exc:
             answer = {"ok": False, "message": str(exc)}
     print(answer.get("message", ""))
@@ -13948,9 +19402,76 @@ async def http_client(reader, writer):
                 content_length=len(page),
             )
             return
-        if path.startswith("/api/features/"):
-            payload = feature_api_payload(path)
+        if path.startswith("/duellogs/"):
+            data = dlog_read(unquote(path[len("/duellogs/") :]))
+            if data is None:
+                body, status, kind = (
+                    b"No such duel log",
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                )
+            else:
+                body, status, kind = data, "200 OK", "application/octet-stream"
+            await send_http(
+                writer,
+                status,
+                b"" if method == "HEAD" else body,
+                kind,
+                content_length=len(body),
+            )
+            return
+        if path.rstrip("/") == "/web/replays" or path.startswith("/web/replay/"):
+            record_id = (
+                path[len("/web/replay/") :].strip("/")
+                if path.startswith("/web/replay/")
+                else ""
+            )
+            record = (
+                find_replay(record_id) if REPLAY_ID_PATTERN.match(record_id) else None
+            )
+            if path.startswith("/web/replay/") and record is None:
+                page, status = b"No such recording", "404 Not Found"
+                kind = "text/plain; charset=utf-8"
+            else:
+                page, status = (
+                    replay_list_page() if record is None else replay_page(record)
+                ), "200 OK"
+                kind = "text/html; charset=utf-8"
+            await send_http(
+                writer,
+                status,
+                b"" if method == "HEAD" else page,
+                kind,
+                content_length=len(page),
+            )
+            return
+        if path.rstrip("/") == "/web/leaderboard":
+            country = (parse_qs(urlsplit(target).query).get("country") or [""])[0]
+            page = leaderboard_page(country[:2] if country.isalpha() else None)
+            await send_http(
+                writer,
+                "200 OK",
+                b"" if method == "HEAD" else page,
+                "text/html; charset=utf-8",
+                content_length=len(page),
+            )
+            return
+        if path.startswith("/api/features"):
+            path = path.rstrip("/") or "/"
+            if path == "/api/features":
+                payload = {
+                    "routes": [
+                        "/api/features/packs",
+                        "/api/features/banlists",
+                        "/api/features/replays",
+                        "/api/features/leaderboard",
+                        "/api/features/duellogs",
+                    ]
+                }
+            else:
+                payload = feature_api_payload(path)
             if payload is None:
+                log.warning("[HTTP] No feature data for %s (from %s)", path, addr)
                 await send_http(writer, "404 Not Found", b"Not found")
                 return
             page = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
@@ -14012,9 +19533,11 @@ async def main():
     servers = []
     ticker = None
     maintenance_task = None
+    events_task = None
     backup_task = None
     admin_server = None
     restore_hosting_settings()
+    load_live_settings()
     if AUTO_BACKUPS:
         make_backup("start")
 
@@ -14072,6 +19595,7 @@ async def main():
 
         log.info("======================================")
         log.info("          YGO3 PRIVATE SERVER")
+        log.info("   Build: chat commands, Auto Duel, hosted duels, events")
         log.info("======================================")
         log.info("Gate:  %s:%d", HOST, GATE_PORT)
         log.info("Front: %s:%d", HOST, FRONT_PORT)
@@ -14082,6 +19606,9 @@ async def main():
 
         ticker = asyncio.create_task(rental_ticker())  # ends rentals at their term
         maintenance_task = asyncio.create_task(maintenance_ticker())
+        events_task = asyncio.create_task(
+            official_ticker()
+        )  # starts and ends official events and the Championship
         if AUTO_BACKUPS:
             backup_task = asyncio.create_task(
                 backup_ticker()
@@ -14100,6 +19627,8 @@ async def main():
             ticker.cancel()
         if maintenance_task is not None:
             maintenance_task.cancel()
+        if events_task is not None:
+            events_task.cancel()
         if backup_task is not None:
             backup_task.cancel()
         if admin_server is not None:
