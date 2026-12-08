@@ -167,11 +167,11 @@ More screenshots of the original client running on the private server. Click a s
 
 NPCs can make their own decisions, talk to you and react to what happens during duels.
 
-The AI runs locally through [LM Studio](https://lmstudio.ai/), using your own language model. No online AI service is required.
+The AI runs locally through [LM Studio](https://lmstudio.ai/download), using your own language model. No online AI service is required.
 
 ### ▶️ How to enable it
 
-1. Install [LM Studio](https://lmstudio.ai/).
+1. Install [LM Studio](https://lmstudio.ai/download).
 2. Download and load a language model.
 3. Start the LM Studio Local Server.
 4. Open the private server dashboard.
